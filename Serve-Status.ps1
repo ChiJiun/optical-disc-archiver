@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   在 localhost 提供光碟保存狀態頁與設定頁（只接受本機連線）。

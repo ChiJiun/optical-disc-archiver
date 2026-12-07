@@ -1,9 +1,9 @@
-#Requires -RunAsAdministrator
+﻿#Requires -RunAsAdministrator
 # 一次性設定：登入 Windows 時自動啟動監看程式與狀態頁
 # 用「系統管理員」身分執行 PowerShell 後，執行此檔即可（只需做一次）
 
 $ErrorActionPreference = 'Stop'
-$pwsh = (Get-Command pwsh).Source
+$pwsh = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $dir  = $PSScriptRoot
 
 Register-ScheduledTask -TaskName 'OpticalArchive' -Force `

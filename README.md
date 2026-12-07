@@ -1,4 +1,4 @@
-# Optical Disc Archiver
+﻿# Optical Disc Archiver
 
 在 Windows 上，光碟機偵測到光碟就自動複製到外接硬碟，逐檔以 SHA256 校驗，並提供 localhost 狀態頁與設定頁。適合一次要保存大量光碟（例如交易所分時資料）的情境。
 
@@ -16,7 +16,7 @@
 ## 需求
 
 - Windows 10／11
-- [PowerShell 7（pwsh）](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows)
+- Windows PowerShell 5.1（Windows 內建即可）；PowerShell 7 也可以用
 - 光碟機（USB 或內建皆可）
 - 外接硬碟（或任何有足夠空間的磁碟）
 
@@ -37,7 +37,7 @@
 用系統管理員身分開 PowerShell，執行：
 
 ```powershell
-& 'C:\你的路徑\Setup-AutoStart.ps1'
+& 'C:\你的路徑\Setup-AutoStart.ps1'  # 需以系統管理員執行
 ```
 
 之後每次登入 Windows 會自動啟動監看程式與狀態頁。只需要設定一次。
@@ -74,7 +74,7 @@
 ## 測速
 
 ```powershell
-pwsh -File .\Archive-OpticalDisc.ps1 -Benchmark
+powershell -File .\Archive-OpticalDisc.ps1 -Benchmark
 ```
 
 對光碟上最大的檔案，用不同緩衝大小各讀 32 MB 並顯示 MB/s。

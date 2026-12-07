@@ -1,10 +1,10 @@
-# 啟動光碟保存監看程式與 localhost 狀態頁；已在執行的就不重複啟動
+﻿# 啟動光碟保存監看程式與 localhost 狀態頁；已在執行的就不重複啟動
 $ErrorActionPreference = 'Stop'
-$pwsh = (Get-Command pwsh).Source
+$pwsh = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
 function Test-Running {
     param([string]$ScriptName)
-    $procs = Get-CimInstance -ClassName Win32_Process -Filter "Name='pwsh.exe'" |
+    $procs = Get-CimInstance -ClassName Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" |
         Where-Object { $_.CommandLine -like "*$ScriptName*" }
     return (@($procs).Count -gt 0)
 }
