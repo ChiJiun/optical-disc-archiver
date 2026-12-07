@@ -1,0 +1,382 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+  偵測光碟機中的光碟，自動複製、逐檔校驗（SHA256），並依類別整理到外接硬碟。
+
+.EXAMPLE
+  # 常駐監看（換碟後自動處理）
+  .\Archive-OpticalDisc.ps1
+
+.EXAMPLE
+  # 只處理目前已插入的光碟後結束
+  .\Archive-OpticalDisc.ps1 -Once
+
+.NOTES
+  保存結構：<DestRoot>\<類別>\<卷標>_<指紋8碼>\  （含 _manifest.csv 與 _COMPLETE.txt）
+  同一張光碟（檔案清單與大小相同）不會重複保存。
+  校驗失敗的光碟不會產生 _COMPLETE.txt，下次插入會重新處理。
+#>
+param(
+    [switch]$Once,
+    [int]$PollSeconds = 5,
+    [switch]$Benchmark       # 只測試光碟讀取速度（不保存），結束後退出
+)
+
+$ErrorActionPreference = 'Stop'
+
+# 設定檔（保存位置、監看的光碟機、緩衝大小）；每次輪詢都會重新讀取，可在 localhost 設定頁修改
+$ConfigFile = Join-Path $PSScriptRoot 'config.json'
+$script:DestRoot    = 'F:\OpticalArchive'
+$script:DriveFilter = @()
+$script:BufferMB    = 4
+
+function Get-Config {
+    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 4 }
+    if (Test-Path -LiteralPath $ConfigFile) {
+        try {
+            $c = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($c.DestRoot) { $cfg.DestRoot = [string]$c.DestRoot }
+            if ($null -ne $c.Drives) { $cfg.Drives = @($c.Drives) }
+            if ($c.BufferMB) { $cfg.BufferMB = [int]$c.BufferMB }
+        }
+        catch { }
+    }
+    $cfg
+}
+
+function Set-ActiveConfig {
+    $cfg = Get-Config
+    $script:DestRoot    = $cfg.DestRoot
+    $script:DriveFilter = @($cfg.Drives | ForEach-Object { ([string]$_).ToUpper() })
+    $script:BufferMB    = $cfg.BufferMB
+}
+
+function Write-Log {
+    param([string]$Message, [string]$Level = 'INFO')
+    $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    Write-Host $line
+    if (Test-Path -LiteralPath $script:DestRoot) {
+        $logDir = Join-Path $script:DestRoot '_logs'
+        New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+        $logFile = Join-Path $logDir ('archive_' + (Get-Date -Format 'yyyyMMdd') + '.log')
+        Add-Content -LiteralPath $logFile -Value $line -Encoding UTF8
+    }
+}
+
+# 狀態檔（供 Serve-Status.ps1 的 localhost 狀態頁讀取）；寫入失敗不影響保存
+$StateDir   = Join-Path $PSScriptRoot 'state'
+$StatusFile = Join-Path $StateDir 'status.json'
+$script:St  = [ordered]@{
+    watcher_pid = $PID; mode = $null; state = 'starting'; heartbeat = $null
+    drive = $null; label = $null; message = $null
+    bytes_done = 0; bytes_total = 0; started_at = $null
+}
+
+function Set-Status {
+    param([hashtable]$Changes = @{})
+    foreach ($k in $Changes.Keys) { $script:St[$k] = $Changes[$k] }
+    $script:St['heartbeat'] = (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss')
+    try {
+        New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+        $tmp = "$StatusFile.tmp"
+        ($script:St | ConvertTo-Json) | Set-Content -LiteralPath $tmp -Encoding UTF8
+        Move-Item -LiteralPath $tmp -Destination $StatusFile -Force
+    }
+    catch { }
+}
+
+# 依卷標關鍵字決定類別資料夾，可自行增修
+function Get-Category {
+    param([string]$Label)
+    switch -Regex ($Label) {
+        'opt|option|選擇權|TXO'  { return 'Options' }
+        'fut|future|期貨|TXF'    { return 'Futures' }
+        'twse|listed|上市'       { return 'Listed' }
+        'otc|tpex|上櫃'          { return 'OTC' }
+        default                  { return 'Other' }
+    }
+}
+
+# 依所有 _COMPLETE.txt 與 _manifest.csv 重建總目錄：
+#   _catalog\discs.csv  每張光碟一列（類別、卷標、檔數、大小、保存時間、位置）
+#   _catalog\files.csv  每個檔案一列（屬於哪張光碟、路徑、大小、SHA256）
+function Update-Catalog {
+    $cat = Join-Path $DestRoot '_catalog'
+    New-Item -ItemType Directory -Force -Path $cat | Out-Null
+    $discs = New-Object System.Collections.Generic.List[object]
+    $files = New-Object System.Collections.Generic.List[object]
+
+    foreach ($marker in @(Get-ChildItem -LiteralPath $DestRoot -Recurse -Filter '_COMPLETE.txt' -File)) {
+        $dir  = $marker.DirectoryName
+        $meta = @{}
+        foreach ($line in Get-Content -LiteralPath $marker.FullName -Encoding UTF8) {
+            if ($line -match '^([^=]+)=(.*)$') { $meta[$matches[1]] = $matches[2] }
+        }
+        $rel = $dir.Substring($DestRoot.Length).TrimStart('\')
+        $discs.Add([pscustomobject]@{
+            Category    = $meta['category']
+            Label       = $meta['label']
+            Source      = $meta['source']
+            Fingerprint = $meta['fingerprint']
+            Files       = $meta['files']
+            GB          = [math]::Round([long]$meta['bytes'] / 1GB, 3)
+            Completed   = $meta['completed']
+            Folder      = $rel
+        })
+        $mf = Join-Path $dir '_manifest.csv'
+        if (Test-Path -LiteralPath $mf) {
+            foreach ($row in @(Import-Csv -LiteralPath $mf)) {
+                $files.Add([pscustomobject]@{
+                    Category = $meta['category']
+                    Label    = $meta['label']
+                    Folder   = $rel
+                    File     = $row.File
+                    Bytes    = $row.Bytes
+                    SHA256   = $row.SHA256
+                })
+            }
+        }
+    }
+
+    $discs | Sort-Object Category, Label | Export-Csv -LiteralPath (Join-Path $cat 'discs.csv') -NoTypeInformation -Encoding UTF8
+    $files | Sort-Object Category, Label, File | Export-Csv -LiteralPath (Join-Path $cat 'files.csv') -NoTypeInformation -Encoding UTF8
+}
+
+function Get-OpticalDiscs {
+    # DriveType 5 = 光碟機；Size 為 null 代表沒有光碟；依設定篩選要監看的光碟機（空 = 全部）
+    $discs = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=5' | Where-Object { $_.Size -gt 0 })
+    if ($script:DriveFilter.Count -gt 0) {
+        $discs = @($discs | Where-Object { $script:DriveFilter -contains $_.DeviceID })
+    }
+    $discs
+}
+
+# 測速：對光碟上最大的檔案，用不同區塊大小各讀 32 MB（每次換不同位置，避免系統快取干擾）
+function Invoke-Benchmark {
+    $disc = Get-OpticalDiscs | Select-Object -First 1
+    if (-not $disc) { throw '找不到已插入的光碟' }
+    $root = "$($disc.DeviceID)\"
+    $big  = Get-ChildItem -LiteralPath $root -Recurse -File | Sort-Object Length -Descending | Select-Object -First 1
+    if (-not $big -or $big.Length -lt 200MB) { throw '光碟上沒有足夠大的檔案（需 200 MB 以上）可測速' }
+
+    Write-Host "測速檔案：$($big.FullName)（$([math]::Round($big.Length/1MB)) MB）"
+    $sizesKB = @(64, 256, 1024, 4096, 16384)
+    $i = 0
+    foreach ($kb in $sizesKB) {
+        $buf   = New-Object byte[] ($kb * 1KB)
+        $offset = [long]$i * 32MB
+        $fs    = [System.IO.FileStream]::new($big.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, [int]($kb * 1KB), [IO.FileOptions]::SequentialScan)
+        $fs.Seek($offset, [IO.SeekOrigin]::Begin) | Out-Null
+        $total = 0L
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($total -lt 32MB) {
+            $n = $fs.Read($buf, 0, $buf.Length)
+            if ($n -le 0) { break }
+            $total += $n
+        }
+        $sw.Stop()
+        $fs.Dispose()
+        Write-Host ('區塊 {0,6} KB：{1,6:N2} MB/s（讀 {2} MB，{3:N1} 秒）' -f $kb, ($total / 1MB / $sw.Elapsed.TotalSeconds), [math]::Round($total / 1MB), $sw.Elapsed.TotalSeconds)
+        $i++
+    }
+}
+
+function Invoke-ArchiveDisc {
+    param([string]$DriveLetter)
+
+    if (-not (Test-Path -LiteralPath $DestRoot)) {
+        throw "找不到保存根目錄 $DestRoot（外接硬碟是否已接上？）"
+    }
+
+    $vol   = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$DriveLetter'"
+    $label = if ($vol.VolumeName) { $vol.VolumeName } else { 'NoLabel' }
+    $root  = "$DriveLetter\"
+
+    $rows = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force | ForEach-Object {
+        [pscustomobject]@{
+            Rel  = $_.FullName.Substring($root.Length)
+            Size = [long]$_.Length
+            Full = $_.FullName
+        }
+    })
+    if ($rows.Count -eq 0) { throw "光碟 $DriveLetter 沒有任何檔案" }
+
+    # 指紋：檔案相對路徑 + 大小 的 SHA256 前 8 碼，用來辨識是否為同一張光碟
+    $fpText = ($rows | Sort-Object Rel | ForEach-Object { '{0}|{1}' -f $_.Rel, $_.Size }) -join "`n"
+    $sha    = [System.Security.Cryptography.SHA256]::Create()
+    $fp     = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($fpText)))).Replace('-', '').Substring(0, 8)
+
+    $category = Get-Category $label
+    $safeLabel = ($label -replace '[\\/:*?"<>|]', '_').Trim()
+    if (-not $safeLabel) { $safeLabel = 'NoLabel' }
+    $dest   = Join-Path $DestRoot (Join-Path $category ('{0}_{1}' -f $safeLabel, $fp))
+    $marker = Join-Path $dest '_COMPLETE.txt'
+
+    if (Test-Path -LiteralPath $marker) {
+        Write-Log "已保存且校驗完成，略過：$dest"
+        Set-Status @{ state = 'skipped'; message = "已保存過，略過：$label" }
+        return
+    }
+
+    # 空間檢查（保留 5% 餘量）
+    $need = [long](($rows | Measure-Object -Property Size -Sum).Sum)
+    $free = (Get-PSDrive -Name $DestRoot.Substring(0, 1)).Free
+    if ($free -lt ($need * 1.05)) {
+        throw "外接硬碟空間不足：需要 $([math]::Round($need/1GB,2)) GB，可用 $([math]::Round($free/1GB,2)) GB"
+    }
+
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+
+    # 1) 光碟只讀一次：邊讀邊寫入目的地，同時計算來源 SHA256
+    $srcHash = @{}
+    $copyStart = Get-Date
+    $copied    = 0L
+    $lastTick  = Get-Date
+    Set-Status @{ state = 'copying'; label = $label; drive = $DriveLetter; message = $null
+                  bytes_done = 0; bytes_total = $need; started_at = (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss') }
+    $buf = New-Object byte[] ($BufferMB * 1MB)
+    foreach ($r in $rows) {
+        $target = Join-Path $dest $r.Rel
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        $hasher = [System.Security.Cryptography.SHA256]::Create()
+        # SequentialScan 提示系統順序讀取，減少光碟機來回跳動
+        $in = [System.IO.FileStream]::new($r.Full, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, [int]($BufferMB * 1MB), [IO.FileOptions]::SequentialScan)
+        try {
+            # 光碟上的唯讀檔會連同唯讀屬性被複製，覆寫前先清除唯讀屬性
+            if (Test-Path -LiteralPath $target) { (Get-Item -LiteralPath $target).Attributes = 'Normal' }
+            $out = [System.IO.File]::Create($target)
+            try {
+                while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {
+                    $out.Write($buf, 0, $n)
+                    [void]$hasher.TransformBlock($buf, 0, $n, $null, 0)
+                    $copied += $n
+                    if (((Get-Date) - $lastTick).TotalSeconds -ge 3) {
+                        Set-Status @{ bytes_done = $copied }
+                        $lastTick = Get-Date
+                    }
+                }
+            }
+            finally { $out.Dispose() }
+        }
+        finally { $in.Dispose() }
+        [void]$hasher.TransformFinalBlock($buf, 0, 0)
+        $srcHash[$r.Rel] = [BitConverter]::ToString($hasher.Hash).Replace('-', '')
+        $hasher.Dispose()
+    }
+
+    # 2) 逐檔校驗（目的地在硬碟上讀取，速度快）：存在、大小、SHA256
+    $bad = @()
+    foreach ($r in $rows) {
+        $d = Join-Path $dest $r.Rel
+        if (-not (Test-Path -LiteralPath $d)) { $bad += "缺檔 $($r.Rel)"; continue }
+        if ((Get-Item -LiteralPath $d).Length -ne $r.Size) { $bad += "大小不符 $($r.Rel)"; continue }
+        $h = (Get-FileHash -LiteralPath $d -Algorithm SHA256).Hash
+        if ($h -ne $srcHash[$r.Rel]) { $bad += "雜湊不符 $($r.Rel)" }
+    }
+    if ($bad.Count -gt 0) {
+        $bad | ForEach-Object { Write-Log $_ 'ERROR' }
+        throw "校驗失敗 $($bad.Count) 筆，未寫入 _COMPLETE.txt，下次插入會重新處理"
+    }
+
+    # 4) 寫入清單與完成標記
+    $rows | ForEach-Object {
+        [pscustomobject]@{ File = $_.Rel; Bytes = $_.Size; SHA256 = $srcHash[$_.Rel] }
+    } | Export-Csv -LiteralPath (Join-Path $dest '_manifest.csv') -NoTypeInformation -Encoding UTF8
+
+    # 每張光碟的內容摘要（依頂層資料夾／檔案彙總）
+    $sumLines = @(
+        "光碟：$label（來源 $DriveLetter，類別 $category，指紋 $fp）"
+        "保存時間：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+        "總計：$($rows.Count) 檔，$([math]::Round($need/1GB,3)) GB"
+        ''
+        '頂層項目（資料夾／檔案）：'
+    )
+    $sumLines += @($rows | Group-Object { $_.Rel.Split('\')[0] } | ForEach-Object {
+        '{0}  {1} 檔  {2:N1} MB' -f $_.Name, $_.Count, ((($_.Group | Measure-Object -Property Size -Sum).Sum) / 1MB)
+    })
+    $sumLines | Set-Content -LiteralPath (Join-Path $dest '_summary.txt') -Encoding UTF8
+
+    @(
+        "label=$label"
+        "source=$DriveLetter"
+        "category=$category"
+        "fingerprint=$fp"
+        "files=$($rows.Count)"
+        "bytes=$need"
+        "completed=$(Get-Date -Format o)"
+    ) | Set-Content -LiteralPath $marker -Encoding UTF8
+
+    $sec = ((Get-Date) - $copyStart).TotalSeconds
+    $doneMsg = "完成：[{0}]（{1} 檔，{2:N2} GB，耗時 {3:N1} 分，平均 {4:N2} MB/s，已校驗）" -f $label, $rows.Count, ($need / 1GB), ($sec / 60), ($need / 1MB / $sec)
+    Write-Log ($doneMsg + " -> $dest")
+    Update-Catalog
+    Set-Status @{ state = 'done'; bytes_done = $need; message = $doneMsg }
+}
+
+# ---- 主流程 ----
+if (-not (Test-Path -LiteralPath $ConfigFile)) {
+    [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 4 } |
+        ConvertTo-Json | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
+}
+Set-ActiveConfig
+
+if ($Benchmark) {
+    Invoke-Benchmark
+    exit 0
+}
+
+# 單一實例鎖：避免排程常駐程式與手動 -Once 同時處理同一張光碟
+$mutex = New-Object System.Threading.Mutex($false, 'Local\OpticalArchiveWatcher')
+if (-not $mutex.WaitOne(0)) {
+    Write-Host '已有另一個保存程式在執行，本次結束。'
+    exit 0
+}
+
+if (Test-Path -LiteralPath $DestRoot) { Update-Catalog }   # 啟動時重建總目錄
+
+$seen = @{}   # 鍵 = 光碟機代號|磁碟區序號；光碟取出後移除，重新插入可再次處理
+Set-Status @{ mode = $(if ($Once) { 'once' } else { 'watch' }); state = 'idle' }
+
+do {
+    # 每次輪詢重新讀取設定，設定頁的修改會在約 5 秒內套用（正在保存中的碟不受影響）
+    $prevDest   = $script:DestRoot
+    $prevDrives = $script:DriveFilter -join ','
+    Set-ActiveConfig
+    if ($script:DestRoot -ne $prevDest -or ($script:DriveFilter -join ',') -ne $prevDrives) {
+        $drvText = if ($script:DriveFilter.Count) { $script:DriveFilter -join '、' } else { '全部光碟機' }
+        Write-Log "設定已更新：保存位置 $($script:DestRoot)，監看 $drvText"
+    }
+
+    $present = @{}
+    foreach ($disc in Get-OpticalDiscs) {
+        $key = '{0}|{1}' -f $disc.DeviceID, $disc.VolumeSerialNumber
+        $present[$key] = $true
+        if (-not $seen.ContainsKey($key)) {
+            $seen[$key] = 'processing'
+            Set-Status @{ state = 'detected'; drive = $disc.DeviceID; label = $disc.VolumeName; message = $null }
+            try {
+                Invoke-ArchiveDisc -DriveLetter $disc.DeviceID
+                $seen[$key] = 'done'
+            }
+            catch {
+                $seen[$key] = 'failed'
+                Write-Log "處理 $($disc.DeviceID) 失敗：$($_.Exception.Message)" 'ERROR'
+                Set-Status @{ state = 'failed'; message = $_.Exception.Message }
+            }
+        }
+    }
+
+    foreach ($k in @($seen.Keys)) {
+        if (-not $present.ContainsKey($k)) { $seen.Remove($k) }
+    }
+
+    # 沒有光碟時回到待機；有光碟時只更新心跳（讓狀態頁知道監看程式還活著）
+    if ($present.Count -eq 0 -and $script:St['state'] -ne 'idle') {
+        Set-Status @{ state = 'idle'; drive = $null; label = $null; message = $null; bytes_done = 0; bytes_total = 0 }
+    }
+    else { Set-Status @{} }
+
+    if ($Once) { break }
+    Start-Sleep -Seconds $PollSeconds
+} while ($true)
+

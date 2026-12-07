@@ -1,0 +1,6 @@
+# 使用者的本機設定與執行狀態，不上傳
+config.json
+state/
+*.log
+_logs/
+*.tmp
