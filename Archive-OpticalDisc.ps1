@@ -238,6 +238,7 @@ function Invoke-ArchiveDisc {
     Set-Status @{ state = 'copying'; label = $label; drive = $DriveLetter; message = $null
                   bytes_done = 0; bytes_total = $need; started_at = (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss') }
     $buf = New-Object byte[] ($BufferMB * 1MB)
+    $buf2 = New-Object byte[] ($BufferMB * 1MB)
     foreach ($r in $rows) {
         $target = Join-Path $dest $r.Rel
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
@@ -249,14 +250,20 @@ function Invoke-ArchiveDisc {
             if (Test-Path -LiteralPath $target) { (Get-Item -LiteralPath $target).Attributes = 'Normal' }
             $out = [System.IO.File]::Create($target)
             try {
-                while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {
-                    $out.Write($buf, 0, $n)
-                    [void]$hasher.TransformBlock($buf, 0, $n, $null, 0)
+                # 讀寫重疊：寫入目前這塊時，同時讀取下一塊（光碟讀取是瓶頸，可隱藏寫入時間）
+                $cur = $buf; $nxt = $buf2
+                $n = $in.Read($cur, 0, $cur.Length)
+                while ($n -gt 0) {
+                    $rt = $in.ReadAsync($nxt, 0, $nxt.Length)
+                    $out.Write($cur, 0, $n)
+                    [void]$hasher.TransformBlock($cur, 0, $n, $null, 0)
                     $copied += $n
                     if (((Get-Date) - $lastTick).TotalSeconds -ge 3) {
                         Set-Status @{ bytes_done = $copied }
                         $lastTick = Get-Date
                     }
+                    $n = $rt.GetAwaiter().GetResult()
+                    $tmp = $cur; $cur = $nxt; $nxt = $tmp
                 }
             }
             finally { $out.Dispose() }
