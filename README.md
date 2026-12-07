@@ -12,6 +12,7 @@
 - **依類別整理**：依卷標關鍵字分到 `Options`、`Futures`、`Listed`、`OTC`、`Other`，可自行修改。
 - **防重複**：同一張碟（檔案清單相同）不會重複保存。
 - **讀取錯誤處理**：單一檔案讀取失敗會重試（預設 3 次），仍失敗則略過該檔、保存其餘檔案，並記錄到該碟的 _PARTIAL.txt 與 _catalog\errors.csv，狀態頁可查看。
+- **續傳**：部分保存的碟重新插入時，會略過上次已保存的檔案，只補讀失敗的檔案；補齊後刪除 _PARTIAL.txt 並產生 _COMPLETE.txt。
 - **總目錄與摘要**：每張碟有 `_manifest.csv`（每檔 SHA256）與 `_summary.txt`，全部碟彙整在 `_catalog\discs.csv` 與 `files.csv`。
 - **localhost 頁面**：
   - `http://localhost:8080/`：狀態、進度、換碟提示、已保存清單、今日 log。

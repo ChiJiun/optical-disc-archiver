@@ -241,9 +241,22 @@ function Invoke-ArchiveDisc {
                   bytes_done = 0; bytes_total = $need; started_at = (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss') }
     $buf = New-Object byte[] ($BufferMB * 1MB)
     $buf2 = New-Object byte[] ($BufferMB * 1MB)
+    # 續傳：上次部分保存留下的 _manifest.csv 記錄了已成功保存的檔案，這次不重讀
+    $resume = @{}
+    $manifestPath = Join-Path $dest '_manifest.csv'
+    if ((Test-Path -LiteralPath (Join-Path $dest '_PARTIAL.txt')) -and (Test-Path -LiteralPath $manifestPath)) {
+        foreach ($m in @(Import-Csv -LiteralPath $manifestPath)) { $resume[$m.File] = $m.SHA256 }
+    }
+    $resumed = 0
     $failed = New-Object System.Collections.Generic.List[object]
     foreach ($r in $rows) {
         $target = Join-Path $dest $r.Rel
+        if ($resume.ContainsKey($r.Rel) -and (Test-Path -LiteralPath $target) -and (Get-Item -LiteralPath $target).Length -eq $r.Size) {
+            $srcHash[$r.Rel] = $resume[$r.Rel]
+            $copied += $r.Size
+            $resumed++
+            continue
+        }
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
         $ok = $false
         $lastErr = ''
@@ -359,7 +372,9 @@ function Invoke-ArchiveDisc {
         Set-Status @{ state = 'partial'; message = "部分保存：$label，$($failed.Count) 個檔案讀取失敗（已記錄），其餘已保存" }
         return
     }
-    # 4) 寫入清單與完成標記
+    if ($resumed -gt 0) { Write-Log "續傳：[$label] 略過上次已保存的 $resumed 個檔案" }
+    # 4) 寫入清單與完成標記（補齊後清除舊的部分保存標記）
+    Remove-Item -LiteralPath (Join-Path $dest '_PARTIAL.txt') -Force -ErrorAction SilentlyContinue
     $rows | ForEach-Object {
         [pscustomobject]@{ File = $_.Rel; Bytes = $_.Size; SHA256 = $srcHash[$_.Rel] }
     } | Export-Csv -LiteralPath (Join-Path $dest '_manifest.csv') -NoTypeInformation -Encoding UTF8
