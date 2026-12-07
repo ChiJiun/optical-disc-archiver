@@ -19,7 +19,7 @@ $ConfigFile = Join-Path $PSScriptRoot 'config.json'
 
 function Get-Config {
     # 讀取設定檔；檔案不存在或格式錯誤時使用預設值
-    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 4; ReadBackVerify = $false }
+    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false }
     if (Test-Path -LiteralPath $ConfigFile) {
         try {
             $c = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -265,7 +265,7 @@ try {
                     $html = Build-Settings -Message "已儲存：保存位置 $dest，監看 $(if ($drives.Count) { $drives -join '、' } else { '全部光碟機' })" -Current $saved
                 }
                 catch {
-                    $html = Build-Settings -Message $_.Exception.Message -IsError $true -Current ([pscustomobject]@{ DestRoot = $form.dest; Drives = @($form.drives); BufferMB = 4; ReadBackVerify = [bool]$form.verify })
+                    $html = Build-Settings -Message $_.Exception.Message -IsError $true -Current ([pscustomobject]@{ DestRoot = $form.dest; Drives = @($form.drives); BufferMB = 1; ReadBackVerify = [bool]$form.verify })
                 }
             }
             else {

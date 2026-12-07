@@ -28,11 +28,11 @@ $ErrorActionPreference = 'Stop'
 $ConfigFile = Join-Path $PSScriptRoot 'config.json'
 $script:DestRoot    = 'F:\OpticalArchive'
 $script:DriveFilter = @()
-$script:BufferMB    = 4
+$script:BufferMB    = 1
 $script:ReadBackVerify = $false
 
 function Get-Config {
-    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 4; ReadBackVerify = $false }
+    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false }
     if (Test-Path -LiteralPath $ConfigFile) {
         try {
             $c = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -160,14 +160,15 @@ function Invoke-Benchmark {
     if (-not $disc) { throw '找不到已插入的光碟' }
     $root = "$($disc.DeviceID)\"
     $big  = Get-ChildItem -LiteralPath $root -Recurse -File | Sort-Object Length -Descending | Select-Object -First 1
-    if (-not $big -or $big.Length -lt 200MB) { throw '光碟上沒有足夠大的檔案（需 200 MB 以上）可測速' }
+    if (-not $big -or $big.Length -lt 64MB) { throw '光碟上沒有足夠大的檔案（需 64 MB 以上）可測速' }
+    $step = [long][math]::Floor(($big.Length - 32MB) / 4)   # 5 個讀取位置平均分布，且都在檔案範圍內
 
     Write-Host "測速檔案：$($big.FullName)（$([math]::Round($big.Length/1MB)) MB）"
     $sizesKB = @(64, 256, 1024, 4096, 16384)
     $i = 0
     foreach ($kb in $sizesKB) {
         $buf   = New-Object byte[] ($kb * 1KB)
-        $offset = [long]$i * 32MB
+        $offset = [long]$i * $step
         $fs    = [System.IO.FileStream]::new($big.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, [int]($kb * 1KB), [IO.FileOptions]::SequentialScan)
         $fs.Seek($offset, [IO.SeekOrigin]::Begin) | Out-Null
         $total = 0L
@@ -332,7 +333,7 @@ function Invoke-ArchiveDisc {
 
 # ---- 主流程 ----
 if (-not (Test-Path -LiteralPath $ConfigFile)) {
-    [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 4; ReadBackVerify = $false } |
+    [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false } |
         ConvertTo-Json | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
 }
 Set-ActiveConfig
