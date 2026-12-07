@@ -19,13 +19,14 @@ $ConfigFile = Join-Path $PSScriptRoot 'config.json'
 
 function Get-Config {
     # 讀取設定檔；檔案不存在或格式錯誤時使用預設值
-    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 4 }
+    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 4; ReadBackVerify = $false }
     if (Test-Path -LiteralPath $ConfigFile) {
         try {
             $c = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($c.DestRoot) { $cfg.DestRoot = [string]$c.DestRoot }
             if ($null -ne $c.Drives) { $cfg.Drives = @($c.Drives) }
             if ($c.BufferMB) { $cfg.BufferMB = [int]$c.BufferMB }
+            if ($null -ne $c.ReadBackVerify) { $cfg.ReadBackVerify = [bool]$c.ReadBackVerify }
         }
         catch { }
     }
@@ -33,8 +34,8 @@ function Get-Config {
 }
 
 function Save-Config {
-    param([string]$DestRoot, [string[]]$Drives, [int]$BufferMB)
-    $obj = [pscustomobject]@{ DestRoot = $DestRoot; Drives = @($Drives); BufferMB = $BufferMB }
+    param([string]$DestRoot, [string[]]$Drives, [int]$BufferMB, [bool]$ReadBackVerify = $false)
+    $obj = [pscustomobject]@{ DestRoot = $DestRoot; Drives = @($Drives); BufferMB = $BufferMB; ReadBackVerify = $ReadBackVerify }
     $obj | ConvertTo-Json | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
 }
 
@@ -205,14 +206,15 @@ function Build-Settings {
         [void]$h.Append("<p><label><input type='checkbox' name='drive' value='$(HtmlEnc $d.DeviceID)' $checked> <b>$(HtmlEnc $d.DeviceID)</b> $state</label></p>")
     }
     [void]$h.Append('<p>全部不勾選時，視為監看所有光碟機。</p>')
-    [void]$h.Append('</div><button type="submit">儲存設定</button></form>')
+    $vChk = if ($cfg.ReadBackVerify) { 'checked' } else { '' }
+    [void]$h.Append('</div><div class="card"><h2>校驗方式</h2><p><label><input type="checkbox" name="verify" ' + $vChk + '> 保存後回讀外接硬碟逐檔校驗（較慢，能偵測寫入錯誤）</label></p><p>不勾選為快速保存：只確認檔案大小，不回讀硬碟。</p></div><button type="submit">儲存設定</button></form>')
     [void]$h.Append('<p style="color:#888;font-size:12px">設定會在監看程式下一次輪詢（約 5 秒內）套用。正在保存中的光碟會照原設定完成。</p>')
     [void]$h.Append('</body></html>')
     $h.ToString()
 }
 
 function Parse-Form([string]$body) {
-    $r = @{ dest = ''; drives = @() }
+    $r = @{ dest = ''; drives = @(); verify = '' }
     foreach ($pair in $body.Split('&')) {
         if (-not $pair) { continue }
         $kv = $pair.Split('=', 2)
@@ -220,6 +222,7 @@ function Parse-Form([string]$body) {
         $v  = if ($kv.Count -gt 1) { [System.Net.WebUtility]::UrlDecode($kv[1]) } else { '' }
         if ($k -eq 'dest')  { $r.dest = $v }
         if ($k -eq 'drive') { $r.drives += $v }
+        if ($k -eq 'verify') { $r.verify = $v }
     }
     $r
 }
@@ -256,12 +259,13 @@ try {
                     }
                     $drives = @($form.drives | ForEach-Object { $_.ToUpper() } | Where-Object { $_ -match '^[A-Z]:$' } | Select-Object -Unique)
                     $cfgNow = Get-Config
-                    Save-Config -DestRoot $dest -Drives $drives -BufferMB $cfgNow.BufferMB
-                    $saved = [pscustomobject]@{ DestRoot = $dest; Drives = $drives; BufferMB = $cfgNow.BufferMB }
+                    $verifyOn = [bool]$form.verify
+                    Save-Config -DestRoot $dest -Drives $drives -BufferMB $cfgNow.BufferMB -ReadBackVerify $verifyOn
+                    $saved = [pscustomobject]@{ DestRoot = $dest; Drives = $drives; BufferMB = $cfgNow.BufferMB; ReadBackVerify = $verifyOn }
                     $html = Build-Settings -Message "已儲存：保存位置 $dest，監看 $(if ($drives.Count) { $drives -join '、' } else { '全部光碟機' })" -Current $saved
                 }
                 catch {
-                    $html = Build-Settings -Message $_.Exception.Message -IsError $true -Current ([pscustomobject]@{ DestRoot = $form.dest; Drives = @($form.drives); BufferMB = 4 })
+                    $html = Build-Settings -Message $_.Exception.Message -IsError $true -Current ([pscustomobject]@{ DestRoot = $form.dest; Drives = @($form.drives); BufferMB = 4; ReadBackVerify = [bool]$form.verify })
                 }
             }
             else {

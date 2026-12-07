@@ -29,15 +29,17 @@ $ConfigFile = Join-Path $PSScriptRoot 'config.json'
 $script:DestRoot    = 'F:\OpticalArchive'
 $script:DriveFilter = @()
 $script:BufferMB    = 4
+$script:ReadBackVerify = $false
 
 function Get-Config {
-    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 4 }
+    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 4; ReadBackVerify = $false }
     if (Test-Path -LiteralPath $ConfigFile) {
         try {
             $c = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($c.DestRoot) { $cfg.DestRoot = [string]$c.DestRoot }
             if ($null -ne $c.Drives) { $cfg.Drives = @($c.Drives) }
             if ($c.BufferMB) { $cfg.BufferMB = [int]$c.BufferMB }
+            if ($null -ne $c.ReadBackVerify) { $cfg.ReadBackVerify = [bool]$c.ReadBackVerify }
         }
         catch { }
     }
@@ -49,6 +51,7 @@ function Set-ActiveConfig {
     $script:DestRoot    = $cfg.DestRoot
     $script:DriveFilter = @($cfg.Drives | ForEach-Object { ([string]$_).ToUpper() })
     $script:BufferMB    = $cfg.BufferMB
+    $script:ReadBackVerify = [bool]$cfg.ReadBackVerify
 }
 
 function Write-Log {
@@ -273,8 +276,10 @@ function Invoke-ArchiveDisc {
         $d = Join-Path $dest $r.Rel
         if (-not (Test-Path -LiteralPath $d)) { $bad += "缺檔 $($r.Rel)"; continue }
         if ((Get-Item -LiteralPath $d).Length -ne $r.Size) { $bad += "大小不符 $($r.Rel)"; continue }
-        $h = (Get-FileHash -LiteralPath $d -Algorithm SHA256).Hash
-        if ($h -ne $srcHash[$r.Rel]) { $bad += "雜湊不符 $($r.Rel)" }
+        if ($script:ReadBackVerify) {
+            $h = (Get-FileHash -LiteralPath $d -Algorithm SHA256).Hash
+            if ($h -ne $srcHash[$r.Rel]) { $bad += "雜湊不符 $($r.Rel)" }
+        }
     }
     if ($bad.Count -gt 0) {
         $bad | ForEach-Object { Write-Log $_ 'ERROR' }
@@ -307,10 +312,12 @@ function Invoke-ArchiveDisc {
         "files=$($rows.Count)"
         "bytes=$need"
         "completed=$(Get-Date -Format o)"
+        "verified=$(if ($script:ReadBackVerify) { 'yes' } else { 'no' })"
     ) | Set-Content -LiteralPath $marker -Encoding UTF8
 
     $sec = ((Get-Date) - $copyStart).TotalSeconds
     $doneMsg = "完成：[{0}]（{1} 檔，{2:N2} GB，耗時 {3:N1} 分，平均 {4:N2} MB/s，已校驗）" -f $label, $rows.Count, ($need / 1GB), ($sec / 60), ($need / 1MB / $sec)
+    $doneMsg += if ($script:ReadBackVerify) { '' } else { '（快速保存，未回讀校驗）' }
     Write-Log ($doneMsg + " -> $dest")
     Update-Catalog
     Set-Status @{ state = 'done'; bytes_done = $need; message = $doneMsg }
@@ -318,7 +325,7 @@ function Invoke-ArchiveDisc {
 
 # ---- 主流程 ----
 if (-not (Test-Path -LiteralPath $ConfigFile)) {
-    [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 4 } |
+    [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 4; ReadBackVerify = $false } |
         ConvertTo-Json | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
 }
 Set-ActiveConfig
