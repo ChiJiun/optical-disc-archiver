@@ -265,8 +265,11 @@ function Invoke-ArchiveDisc {
     }
 
     # 2) 逐檔校驗（目的地在硬碟上讀取，速度快）：存在、大小、SHA256
+    # 校驗期間更新狀態（同時更新心跳），避免狀態頁誤判為已停止
+    Set-Status @{ state = 'verifying'; bytes_done = $need }
     $bad = @()
     foreach ($r in $rows) {
+        Set-Status @{ state = 'verifying' }
         $d = Join-Path $dest $r.Rel
         if (-not (Test-Path -LiteralPath $d)) { $bad += "缺檔 $($r.Rel)"; continue }
         if ((Get-Item -LiteralPath $d).Length -ne $r.Size) { $bad += "大小不符 $($r.Rel)"; continue }
