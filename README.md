@@ -89,4 +89,4 @@ powershell -File .\Archive-OpticalDisc.ps1 -Benchmark
 
 ## 授權
 
-（待補）
+[MIT License](LICENSE)
