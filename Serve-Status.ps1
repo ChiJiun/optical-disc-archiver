@@ -102,6 +102,7 @@ function Build-Html {
             'verifying' { @('#b45309', '#fef3c7', '保存已完成寫入，正在逐檔校驗，請稍候（完成後會顯示下一步）') }
             'skipped'  { @('#b45309', '#fef3c7', '這張光碟已保存過，請取出並換下一張') }
             'done'     { @('#0a7d2c', '#dcfce7', '本張已保存完成並校驗，可以取出並換下一張') }
+            'partial'  { @('#b45309', '#fef3c7', '部分保存：有檔案讀取失敗（已略過並記錄），可以取出並換下一張') }
             'failed'   { @('#b00020', '#fee2e2', '保存失敗，請看下方訊息，取出後重新插入會再試一次') }
             default    { @('#444', '#eee', "狀態：$($st.state)") }
         }
@@ -162,6 +163,21 @@ function Build-Html {
     }
     [void]$h.Append('</div>')
 
+    # 讀取失敗紀錄（_catalog\errors.csv，最近 50 筆）
+    $errCsv = Join-Path $DestRoot '_catalog\errors.csv'
+    [void]$h.Append('<div class="card"><h2>讀取失敗紀錄</h2>')
+    if (Test-Path -LiteralPath $errCsv) {
+        $errs = @(Import-Csv -LiteralPath $errCsv)
+        [void]$h.Append("<p>共 $($errs.Count) 筆（最近 50 筆）</p>")
+        [void]$h.Append('<table><tr><th>記錄時間</th><th>卷標</th><th>檔案</th><th>大小 (MB)</th><th>錯誤</th></tr>')
+        foreach ($e in @($errs | Select-Object -Last 50)) {
+            $mb = [math]::Round([long]$e.Bytes / 1MB, 1)
+            [void]$h.Append("<tr><td>$(HtmlEnc $e.Recorded)</td><td>$(HtmlEnc $e.Label)</td><td>$(HtmlEnc $e.File)</td><td>$mb</td><td>$(HtmlEnc $e.Error)</td></tr>")
+        }
+        [void]$h.Append('</table>')
+    }
+    else { [void]$h.Append('<p>目前沒有讀取失敗紀錄。</p>') }
+    [void]$h.Append('</div>')
     # 今日 log（最後 30 行）
     [void]$h.Append('<div class="card"><h2>今日 log（最後 30 行）</h2>')
     $logFile = Join-Path $DestRoot ('_logs\archive_' + $now.ToString('yyyyMMdd') + '.log')

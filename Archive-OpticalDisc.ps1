@@ -30,6 +30,7 @@ $script:DestRoot    = 'F:\OpticalArchive'
 $script:DriveFilter = @()
 $script:BufferMB    = 1
 $script:ReadBackVerify = $false
+$ReadAttempts = 3   # 單一檔案讀取失敗時的嘗試次數（含第一次）
 
 function Get-Config {
     $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false }
@@ -240,17 +241,23 @@ function Invoke-ArchiveDisc {
                   bytes_done = 0; bytes_total = $need; started_at = (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss') }
     $buf = New-Object byte[] ($BufferMB * 1MB)
     $buf2 = New-Object byte[] ($BufferMB * 1MB)
+    $failed = New-Object System.Collections.Generic.List[object]
     foreach ($r in $rows) {
         $target = Join-Path $dest $r.Rel
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
-        $hasher = [System.Security.Cryptography.SHA256]::Create()
-        # SequentialScan 提示系統順序讀取，減少光碟機來回跳動
-        $in = [System.IO.FileStream]::new($r.Full, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, [int]($BufferMB * 1MB), [IO.FileOptions]::SequentialScan)
-        try {
-            # 光碟上的唯讀檔會連同唯讀屬性被複製，覆寫前先清除唯讀屬性
-            if (Test-Path -LiteralPath $target) { (Get-Item -LiteralPath $target).Attributes = 'Normal' }
-            $out = [System.IO.File]::Create($target)
+        $ok = $false
+        $lastErr = ''
+        # 讀取失敗（例如光碟暫時讀不穩）時重試；每次重試都從頭重讀此檔
+        for ($attempt = 1; $attempt -le $ReadAttempts -and -not $ok; $attempt++) {
+            $hasher = [System.Security.Cryptography.SHA256]::Create()
+            $in = $null
+            $out = $null
             try {
+                # SequentialScan 提示系統順序讀取，減少光碟機來回跳動
+                $in = [System.IO.FileStream]::new($r.Full, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, [int]($BufferMB * 1MB), [IO.FileOptions]::SequentialScan)
+                # 光碟上的唯讀檔會連同唯讀屬性被複製，覆寫前先清除唯讀屬性
+                if (Test-Path -LiteralPath $target) { (Get-Item -LiteralPath $target).Attributes = 'Normal' }
+                $out = [System.IO.File]::Create($target)
                 # 讀寫重疊：寫入目前這塊時，同時讀取下一塊（光碟讀取是瓶頸，可隱藏寫入時間）
                 $cur = $buf; $nxt = $buf2
                 $n = $in.Read($cur, 0, $cur.Length)
@@ -266,21 +273,38 @@ function Invoke-ArchiveDisc {
                     $n = $rt.GetAwaiter().GetResult()
                     $tmp = $cur; $cur = $nxt; $nxt = $tmp
                 }
+                [void]$hasher.TransformFinalBlock($buf, 0, 0)
+                $srcHash[$r.Rel] = [BitConverter]::ToString($hasher.Hash).Replace('-', '')
+                $ok = $true
             }
-            finally { $out.Dispose() }
+            catch {
+                $lastErr = ($_.Exception.Message -replace '\s+', ' ').Trim()
+                if ($attempt -lt $ReadAttempts) {
+                    Write-Log "讀取失敗，第 $attempt 次重試：$($r.Rel)：$lastErr" 'WARN'
+                    Start-Sleep -Seconds 2
+                }
+            }
+            finally {
+                if ($out) { $out.Dispose() }
+                if ($in) { $in.Dispose() }
+                $hasher.Dispose()
+                # 失敗的這次留下的不完整檔案要刪除
+                if (-not $ok -and (Test-Path -LiteralPath $target)) { Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue }
+            }
         }
-        finally { $in.Dispose() }
-        [void]$hasher.TransformFinalBlock($buf, 0, 0)
-        $srcHash[$r.Rel] = [BitConverter]::ToString($hasher.Hash).Replace('-', '')
-        $hasher.Dispose()
+        if (-not $ok) {
+            Write-Log "讀取失敗（已重試 $ReadAttempts 次，略過此檔）：$($r.Rel)：$lastErr" 'ERROR'
+            $failed.Add([pscustomobject]@{ File = $r.Rel; Bytes = $r.Size; Error = "$lastErr（重試 $ReadAttempts 次仍失敗）" })
+        }
     }
-
     # 2) 逐檔校驗（目的地在硬碟上讀取，速度快）：存在、大小、SHA256
     # 校驗期間更新狀態（同時更新心跳），避免狀態頁誤判為已停止
     Set-Status @{ state = 'verifying'; bytes_done = $need }
+    $failedSet = @{}; foreach ($x in $failed) { $failedSet[$x.File] = $true }
     $bad = @()
     foreach ($r in $rows) {
         Set-Status @{ state = 'verifying' }
+        if ($failedSet.ContainsKey($r.Rel)) { continue }
         $d = Join-Path $dest $r.Rel
         if (-not (Test-Path -LiteralPath $d)) { $bad += "缺檔 $($r.Rel)"; continue }
         if ((Get-Item -LiteralPath $d).Length -ne $r.Size) { $bad += "大小不符 $($r.Rel)"; continue }
@@ -294,6 +318,47 @@ function Invoke-ArchiveDisc {
         throw "校驗失敗 $($bad.Count) 筆，未寫入 _COMPLETE.txt，下次插入會重新處理"
     }
 
+    # 有檔案讀取失敗：保存其餘檔案（已校驗），記錄失敗檔案，不寫入完成標記
+    if ($failed.Count -gt 0) {
+        $okRows = @($rows | Where-Object { -not $failedSet.ContainsKey($_.Rel) })
+        $okRows | ForEach-Object {
+            [pscustomobject]@{ File = $_.Rel; Bytes = $_.Size; SHA256 = $srcHash[$_.Rel] }
+        } | Export-Csv -LiteralPath (Join-Path $dest '_manifest.csv') -NoTypeInformation -Encoding UTF8
+        $partLines = @(
+            "光碟：$label（來源 $DriveLetter，類別 $category，指紋 $fp）"
+            "保存時間：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+            "狀態：部分保存，$($failed.Count) 個檔案讀取失敗已略過，其餘檔案已保存並校驗"
+            ''
+            '讀取失敗的檔案：'
+        )
+        $partLines += @($failed | ForEach-Object { '{0}  錯誤：{1}' -f $_.File, $_.Error })
+        $partLines | Set-Content -LiteralPath (Join-Path $dest '_PARTIAL.txt') -Encoding UTF8
+
+        # 失敗紀錄彙整到 _catalog\errors.csv（同一張碟同一檔案只記一次）
+        $catDir = Join-Path $DestRoot '_catalog'
+        New-Item -ItemType Directory -Force -Path $catDir | Out-Null
+        $errCsv = Join-Path $catDir 'errors.csv'
+        $existingKeys = @{}
+        if (Test-Path -LiteralPath $errCsv) {
+            foreach ($e in @(Import-Csv -LiteralPath $errCsv)) { $existingKeys["$($e.Label)|$($e.File)"] = $true }
+        }
+        $newRows = @()
+        foreach ($x in $failed) {
+            if (-not $existingKeys.ContainsKey("$label|$($x.File)")) {
+                $newRows += [pscustomobject]@{
+                    Recorded = (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss'); Label = $label; Source = $DriveLetter
+                    Folder = (Split-Path -Leaf $dest); File = $x.File; Bytes = $x.Bytes; Error = $x.Error
+                }
+            }
+        }
+        if ($newRows.Count -gt 0) {
+            if (Test-Path -LiteralPath $errCsv) { $newRows | Export-Csv -LiteralPath $errCsv -NoTypeInformation -Append -Encoding UTF8 }
+            else { $newRows | Export-Csv -LiteralPath $errCsv -NoTypeInformation -Encoding UTF8 }
+        }
+        Write-Log "部分保存：[$label] 有 $($failed.Count) 個檔案讀取失敗，已記錄於 _catalog\errors.csv 與該碟的 _PARTIAL.txt" 'ERROR'
+        Set-Status @{ state = 'partial'; message = "部分保存：$label，$($failed.Count) 個檔案讀取失敗（已記錄），其餘已保存" }
+        return
+    }
     # 4) 寫入清單與完成標記
     $rows | ForEach-Object {
         [pscustomobject]@{ File = $_.Rel; Bytes = $_.Size; SHA256 = $srcHash[$_.Rel] }

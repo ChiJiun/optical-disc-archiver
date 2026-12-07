@@ -11,6 +11,7 @@
   - *回讀校驗*：寫入後逐檔回讀外接硬碟比對 SHA256，較慢但能偵測寫入錯誤，完成標記 erified=yes。
 - **依類別整理**：依卷標關鍵字分到 `Options`、`Futures`、`Listed`、`OTC`、`Other`，可自行修改。
 - **防重複**：同一張碟（檔案清單相同）不會重複保存。
+- **讀取錯誤處理**：單一檔案讀取失敗會重試（預設 3 次），仍失敗則略過該檔、保存其餘檔案，並記錄到該碟的 _PARTIAL.txt 與 _catalog\errors.csv，狀態頁可查看。
 - **總目錄與摘要**：每張碟有 `_manifest.csv`（每檔 SHA256）與 `_summary.txt`，全部碟彙整在 `_catalog\discs.csv` 與 `files.csv`。
 - **localhost 頁面**：
   - `http://localhost:8080/`：狀態、進度、換碟提示、已保存清單、今日 log。
