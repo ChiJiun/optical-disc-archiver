@@ -212,6 +212,11 @@ function Invoke-ArchiveDisc {
     $fp     = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($fpText)))).Replace('-', '').Substring(0, 8)
 
     $category = Get-Category $label
+    # 卷標判斷不出來時（例如「我的光碟」），依檔名判斷：選擇權檔名為 o+日期.csv 或 Opt_ 開頭
+    if ($category -eq 'Other') {
+        $optNames = @($rows | Where-Object { (Split-Path -Leaf $_.Rel) -match '^(o\d{8}\.csv|Opt_)' }).Count
+        if ($rows.Count -gt 0 -and ($optNames / $rows.Count) -ge 0.5) { $category = 'Options' }
+    }
     $safeLabel = ($label -replace '[\\/:*?"<>|]', '_').Trim()
     if (-not $safeLabel) { $safeLabel = 'NoLabel' }
     $dest   = Join-Path $DestRoot (Join-Path $category ('{0}_{1}' -f $safeLabel, $fp))
