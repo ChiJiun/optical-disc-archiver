@@ -215,7 +215,12 @@ function Invoke-ArchiveDisc {
     # 卷標判斷不出來時（例如「我的光碟」），依檔名判斷：選擇權檔名為 o+日期.csv 或 Opt_ 開頭
     if ($category -eq 'Other') {
         $optNames = @($rows | Where-Object { (Split-Path -Leaf $_.Rel) -match '^(o\d{8}\.csv|Opt_)' }).Count
-        if ($rows.Count -gt 0 -and ($optNames / $rows.Count) -ge 0.5) { $category = 'Options' }
+        if ($rows.Count -gt 0 -and ($optNames / $rows.Count) -ge 0.5) {
+            $category = 'Options'
+            # 通用卷標（如「我的光碟」）改用內層資料夾名稱，例如 2017Da → Option2017Da，與既有命名一致
+            $tops = @($rows | ForEach-Object { $_.Rel.Split('\')[0] } | Sort-Object -Unique)
+            if ($tops.Count -eq 1 -and $tops[0] -match '^(\d{4}[A-Za-z]{2})$') { $label = 'Option' + $tops[0] }
+        }
     }
     $safeLabel = ($label -replace '[\\/:*?"<>|]', '_').Trim()
     if (-not $safeLabel) { $safeLabel = 'NoLabel' }
