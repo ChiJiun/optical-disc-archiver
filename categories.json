@@ -1,0 +1,11 @@
+{
+  "_說明": "類別規則。LabelPattern 比對卷標（不分大小寫的正規表示式），FilePattern 比對檔名，FileMatchRatio 為檔名符合的比例門檻。FolderLabelPrefix 為通用卷標時，用內層唯一資料夾名稱組成卷標。規則依順序比對。",
+  "FileMatchRatio": 0.5,
+  "DefaultCategory": "Other",
+  "Categories": [
+    { "Name": "Options", "LabelPattern": "opt|option|選擇權|TXO", "FilePattern": "^(o\\d{8}\\.csv|Opt_)", "FolderLabelPrefix": "Option" },
+    { "Name": "Futures", "LabelPattern": "fut|future|期貨|TXF" },
+    { "Name": "Listed",  "LabelPattern": "twse|listed|上市" },
+    { "Name": "OTC",     "LabelPattern": "otc|tpex|上櫃" }
+  ]
+}

@@ -89,18 +89,45 @@ function Set-Status {
     catch { }
 }
 
-# 依卷標關鍵字決定類別資料夾，可自行增修
-function Get-Category {
-    param([string]$Label)
-    switch -Regex ($Label) {
-        'opt|option|選擇權|TXO'  { return 'Options' }
-        'fut|future|期貨|TXF'    { return 'Futures' }
-        'twse|listed|上市'       { return 'Listed' }
-        'otc|tpex|上櫃'          { return 'OTC' }
-        default                  { return 'Other' }
+# 類別規則放在 categories.json（與腳本同資料夾，可上傳 GitHub）；找不到或格式錯誤時全部歸為 Other
+$CategoryFile = Join-Path $PSScriptRoot 'categories.json'
+function Get-CategoryRules {
+    $rules = [pscustomobject]@{ Categories = @(); FileMatchRatio = 0.5; DefaultCategory = 'Other' }
+    if (Test-Path -LiteralPath $CategoryFile) {
+        try {
+            $c = Get-Content -LiteralPath $CategoryFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $rules.Categories = @($c.Categories)
+            if ($null -ne $c.FileMatchRatio) { $rules.FileMatchRatio = [double]$c.FileMatchRatio }
+            if ($c.DefaultCategory) { $rules.DefaultCategory = [string]$c.DefaultCategory }
+        }
+        catch { Write-Log "categories.json 格式錯誤，全部歸為 Other：$($_.Exception.Message)" 'WARN' }
     }
+    $rules
 }
 
+# 回傳 @{ Category; Label }：先看卷標關鍵字，判斷不出來再看檔名，最後才用預設類別
+function Get-Classification {
+    param([string]$Label, $Rows)
+    $rules = Get-CategoryRules
+    foreach ($c in $rules.Categories) {
+        if ($c.LabelPattern -and $Label -match $c.LabelPattern) { return @{ Category = $c.Name; Label = $Label } }
+    }
+    foreach ($c in $rules.Categories) {
+        if (-not $c.FilePattern -or $Rows.Count -eq 0) { continue }
+        $hit = @($Rows | Where-Object { (Split-Path -Leaf $_.Rel) -match $c.FilePattern }).Count
+        if (($hit / $Rows.Count) -ge $rules.FileMatchRatio) {
+            $newLabel = $Label
+            # 通用卷標（如「我的光碟」）改用內層唯一資料夾名稱，例如 2017Da → Option2017Da
+            # 只看資料夾裡的檔案（忽略頂層的說明文件等）
+            if ($c.FolderLabelPrefix) {
+                $tops = @($Rows | Where-Object { $_.Rel -like '*\*' } | ForEach-Object { $_.Rel.Split('\')[0] } | Sort-Object -Unique)
+                if ($tops.Count -eq 1 -and $tops[0] -match '^(\d{4}[A-Za-z]{2})$') { $newLabel = [string]$c.FolderLabelPrefix + $tops[0] }
+            }
+            return @{ Category = $c.Name; Label = $newLabel }
+        }
+    }
+    return @{ Category = $rules.DefaultCategory; Label = $Label }
+}
 # 依所有 _COMPLETE.txt 與 _manifest.csv 重建總目錄：
 #   _catalog\discs.csv  每張光碟一列（類別、卷標、檔數、大小、保存時間、位置）
 #   _catalog\files.csv  每個檔案一列（屬於哪張光碟、路徑、大小、SHA256）
@@ -211,18 +238,8 @@ function Invoke-ArchiveDisc {
     $sha    = [System.Security.Cryptography.SHA256]::Create()
     $fp     = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($fpText)))).Replace('-', '').Substring(0, 8)
 
-    $category = Get-Category $label
-    # 卷標判斷不出來時（例如「我的光碟」），依檔名判斷：選擇權檔名為 o+日期.csv 或 Opt_ 開頭
-    if ($category -eq 'Other') {
-        $optNames = @($rows | Where-Object { (Split-Path -Leaf $_.Rel) -match '^(o\d{8}\.csv|Opt_)' }).Count
-        if ($rows.Count -gt 0 -and ($optNames / $rows.Count) -ge 0.5) {
-            $category = 'Options'
-            # 通用卷標（如「我的光碟」）改用內層資料夾名稱，例如 2017Da → Option2017Da，與既有命名一致
-            # 只看放在資料夾裡的檔案（忽略頂層的說明文件等）
-            $tops = @($rows | Where-Object { $_.Rel -like '*\*' } | ForEach-Object { $_.Rel.Split('\')[0] } | Sort-Object -Unique)
-            if ($tops.Count -eq 1 -and $tops[0] -match '^(\d{4}[A-Za-z]{2})$') { $label = 'Option' + $tops[0] }
-        }
-    }
+    $cls = Get-Classification -Label $label -Rows $rows
+    $category = $cls.Category; $label = $cls.Label
     $safeLabel = ($label -replace '[\\/:*?"<>|]', '_').Trim()
     if (-not $safeLabel) { $safeLabel = 'NoLabel' }
     $dest   = Join-Path $DestRoot (Join-Path $category ('{0}_{1}' -f $safeLabel, $fp))
