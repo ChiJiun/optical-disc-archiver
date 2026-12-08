@@ -109,8 +109,19 @@ function Get-CategoryRules {
 function Get-Classification {
     param([string]$Label, $Rows)
     $rules = Get-CategoryRules
+    # 卷標命中類別時，若該類別設有 FolderLabelPrefix 且內層是唯一的 YYYYXX 資料夾，一律用它組成卷標（不沿用光碟上的卷標）
+    $innerLabel = {
+        param($c, $Rows)
+        if (-not $c.FolderLabelPrefix) { return $null }
+        $tops = @($Rows | Where-Object { $_.Rel -like '*\*' } | ForEach-Object { $_.Rel.Split('\')[0] } | Sort-Object -Unique)
+        if ($tops.Count -eq 1 -and $tops[0] -match '^(\d{4}[A-Za-z]{2})$') { return [string]$c.FolderLabelPrefix + $tops[0] }
+        return $null
+    }
     foreach ($c in $rules.Categories) {
-        if ($c.LabelPattern -and $Label -match $c.LabelPattern) { return @{ Category = $c.Name; Label = $Label } }
+        if ($c.LabelPattern -and $Label -match $c.LabelPattern) {
+            $name = & $innerLabel $c $Rows
+            return @{ Category = $c.Name; Label = $(if ($name) { $name } else { $Label }) }
+        }
     }
     foreach ($c in $rules.Categories) {
         if (-not $c.FilePattern -or $Rows.Count -eq 0) { continue }
