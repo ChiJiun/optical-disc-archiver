@@ -19,7 +19,7 @@ $ConfigFile = Join-Path $PSScriptRoot 'config.json'
 
 function Get-Config {
     # 讀取設定檔；檔案不存在或格式錯誤時使用預設值
-    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false }
+    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false; AutoEject = $true }
     if (Test-Path -LiteralPath $ConfigFile) {
         try {
             $c = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -27,6 +27,7 @@ function Get-Config {
             if ($null -ne $c.Drives) { $cfg.Drives = @($c.Drives) }
             if ($c.BufferMB) { $cfg.BufferMB = [int]$c.BufferMB }
             if ($null -ne $c.ReadBackVerify) { $cfg.ReadBackVerify = [bool]$c.ReadBackVerify }
+            if ($null -ne $c.AutoEject) { $cfg.AutoEject = [bool]$c.AutoEject }
         }
         catch { }
     }
@@ -34,8 +35,8 @@ function Get-Config {
 }
 
 function Save-Config {
-    param([string]$DestRoot, [string[]]$Drives, [int]$BufferMB, [bool]$ReadBackVerify = $false)
-    $obj = [pscustomobject]@{ DestRoot = $DestRoot; Drives = @($Drives); BufferMB = $BufferMB; ReadBackVerify = $ReadBackVerify }
+    param([string]$DestRoot, [string[]]$Drives, [int]$BufferMB, [bool]$ReadBackVerify = $false, [bool]$AutoEject = $true)
+    $obj = [pscustomobject]@{ DestRoot = $DestRoot; Drives = @($Drives); BufferMB = $BufferMB; ReadBackVerify = $ReadBackVerify; AutoEject = $AutoEject }
     $obj | ConvertTo-Json | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
 }
 
@@ -223,14 +224,16 @@ function Build-Settings {
     }
     [void]$h.Append('<p>全部不勾選時，視為監看所有光碟機。</p>')
     $vChk = if ($cfg.ReadBackVerify) { 'checked' } else { '' }
-    [void]$h.Append('</div><div class="card"><h2>校驗方式</h2><p><label><input type="checkbox" name="verify" ' + $vChk + '> 保存後回讀外接硬碟逐檔校驗（較慢，能偵測寫入錯誤）</label></p><p>不勾選為快速保存：只確認檔案大小，不回讀硬碟。</p></div><button type="submit">儲存設定</button></form>')
+    [void]$h.Append('</div><div class="card"><h2>校驗方式</h2><p><label><input type="checkbox" name="verify" ' + $vChk + '> 保存後回讀外接硬碟逐檔校驗（較慢，能偵測寫入錯誤）</label></p><p>不勾選為快速保存：只確認檔案大小，不回讀硬碟。</p></div>')
+    $eChk = if ($cfg.AutoEject) { 'checked' } else { '' }
+    [void]$h.Append('<div class="card"><h2>自動退片</h2><p><label><input type="checkbox" name="eject" ' + $eChk + '> 完整保存成功（或已保存過）後自動退出光碟</label></p><p>部分保存或失敗時不會退片。</p></div><button type="submit">儲存設定</button></form>')
     [void]$h.Append('<p style="color:#888;font-size:12px">設定會在監看程式下一次輪詢（約 5 秒內）套用。正在保存中的光碟會照原設定完成。</p>')
     [void]$h.Append('</body></html>')
     $h.ToString()
 }
 
 function Parse-Form([string]$body) {
-    $r = @{ dest = ''; drives = @(); verify = '' }
+    $r = @{ dest = ''; drives = @(); verify = ''; eject = '' }
     foreach ($pair in $body.Split('&')) {
         if (-not $pair) { continue }
         $kv = $pair.Split('=', 2)
@@ -239,6 +242,7 @@ function Parse-Form([string]$body) {
         if ($k -eq 'dest')  { $r.dest = $v }
         if ($k -eq 'drive') { $r.drives += $v }
         if ($k -eq 'verify') { $r.verify = $v }
+        if ($k -eq 'eject') { $r.eject = $v }
     }
     $r
 }
@@ -276,12 +280,13 @@ try {
                     $drives = @($form.drives | ForEach-Object { $_.ToUpper() } | Where-Object { $_ -match '^[A-Z]:$' } | Select-Object -Unique)
                     $cfgNow = Get-Config
                     $verifyOn = [bool]$form.verify
-                    Save-Config -DestRoot $dest -Drives $drives -BufferMB $cfgNow.BufferMB -ReadBackVerify $verifyOn
-                    $saved = [pscustomobject]@{ DestRoot = $dest; Drives = $drives; BufferMB = $cfgNow.BufferMB; ReadBackVerify = $verifyOn }
+                    $ejectOn = [bool]$form.eject
+                    Save-Config -DestRoot $dest -Drives $drives -BufferMB $cfgNow.BufferMB -ReadBackVerify $verifyOn -AutoEject $ejectOn
+                    $saved = [pscustomobject]@{ DestRoot = $dest; Drives = $drives; BufferMB = $cfgNow.BufferMB; ReadBackVerify = $verifyOn; AutoEject = $ejectOn }
                     $html = Build-Settings -Message "已儲存：保存位置 $dest，監看 $(if ($drives.Count) { $drives -join '、' } else { '全部光碟機' })" -Current $saved
                 }
                 catch {
-                    $html = Build-Settings -Message $_.Exception.Message -IsError $true -Current ([pscustomobject]@{ DestRoot = $form.dest; Drives = @($form.drives); BufferMB = 1; ReadBackVerify = [bool]$form.verify })
+                    $html = Build-Settings -Message $_.Exception.Message -IsError $true -Current ([pscustomobject]@{ DestRoot = $form.dest; Drives = @($form.drives); BufferMB = 1; ReadBackVerify = [bool]$form.verify; AutoEject = [bool]$form.eject })
                 }
             }
             else {

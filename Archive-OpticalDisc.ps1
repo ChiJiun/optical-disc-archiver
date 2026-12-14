@@ -30,10 +30,11 @@ $script:DestRoot    = 'F:\OpticalArchive'
 $script:DriveFilter = @()
 $script:BufferMB    = 1
 $script:ReadBackVerify = $false
+$script:AutoEject = $true
 $ReadAttempts = 3   # 單一檔案讀取失敗時的嘗試次數（含第一次）
 
 function Get-Config {
-    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false }
+    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false; AutoEject = $true }
     if (Test-Path -LiteralPath $ConfigFile) {
         try {
             $c = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -41,6 +42,7 @@ function Get-Config {
             if ($null -ne $c.Drives) { $cfg.Drives = @($c.Drives) }
             if ($c.BufferMB) { $cfg.BufferMB = [int]$c.BufferMB }
             if ($null -ne $c.ReadBackVerify) { $cfg.ReadBackVerify = [bool]$c.ReadBackVerify }
+            if ($null -ne $c.AutoEject) { $cfg.AutoEject = [bool]$c.AutoEject }
         }
         catch { }
     }
@@ -53,6 +55,7 @@ function Set-ActiveConfig {
     $script:DriveFilter = @($cfg.Drives | ForEach-Object { ([string]$_).ToUpper() })
     $script:BufferMB    = $cfg.BufferMB
     $script:ReadBackVerify = [bool]$cfg.ReadBackVerify
+    $script:AutoEject   = [bool]$cfg.AutoEject
 }
 
 function Write-Log {
@@ -182,6 +185,28 @@ function Update-Catalog {
 
     $discs | Sort-Object Category, Label | Export-Csv -LiteralPath (Join-Path $cat 'discs.csv') -NoTypeInformation -Encoding UTF8
     $files | Sort-Object Category, Label, File | Export-Csv -LiteralPath (Join-Path $cat 'files.csv') -NoTypeInformation -Encoding UTF8
+}
+
+# 退出光碟（透過檔案總管的「退出」動作）；等待最多 15 秒確認光碟已退出，失敗只記錄警告
+function Invoke-EjectDisc {
+    param([string]$DriveLetter)
+    try {
+        $item = (New-Object -ComObject Shell.Application).Namespace(17).ParseName("$DriveLetter\")
+        if (-not $item) { throw "找不到光碟機 $DriveLetter" }
+        $item.InvokeVerb('Eject')
+        for ($i = 0; $i -lt 15; $i++) {
+            Start-Sleep -Seconds 1
+            $vol = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$DriveLetter'"
+            if (-not ($vol.Size -gt 0)) {
+                Write-Log "已自動退出光碟：$DriveLetter，可以換下一張"
+                return
+            }
+        }
+        Write-Log "已送出退片指令，但 15 秒內未偵測到 $DriveLetter 退出，請手動取出" 'WARN'
+    }
+    catch {
+        Write-Log "自動退片失敗（$DriveLetter），請手動取出：$($_.Exception.Message)" 'WARN'
+    }
 }
 
 function Get-OpticalDiscs {
@@ -452,7 +477,7 @@ function Invoke-ArchiveDisc {
 
 # ---- 主流程 ----
 if (-not (Test-Path -LiteralPath $ConfigFile)) {
-    [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false } |
+    [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false; AutoEject = $true } |
         ConvertTo-Json | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
 }
 Set-ActiveConfig
@@ -494,6 +519,10 @@ do {
             try {
                 Invoke-ArchiveDisc -DriveLetter $disc.DeviceID
                 $seen[$key] = 'done'
+                # 只有完整保存（done）或先前已完整保存（skipped）才退片；部分保存或失敗時留在光碟機
+                if ($script:AutoEject -and $script:St['state'] -in @('done', 'skipped')) {
+                    Invoke-EjectDisc -DriveLetter $disc.DeviceID
+                }
             }
             catch {
                 $seen[$key] = 'failed'
