@@ -282,6 +282,18 @@ function Invoke-ArchiveDisc {
     # 依指紋找整個保存區（<類別>\<卷標>_<指紋>）：分類或卷標規則改過時，同一張碟仍視為已保存／沿用原資料夾續傳
     $existing = @(Get-ChildItem -LiteralPath $DestRoot -Directory | Where-Object { $_.Name -notlike '_*' } |
         ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory -Filter "*_$fp" })
+    # 防指紋碰撞：已保存資料夾的 _manifest.csv 每一筆（路徑、大小）都要在這張碟上，完整保存的筆數還要相同
+    $discSet = @{}; foreach ($r in $rows) { $discSet[$r.Rel] = $r.Size }
+    $existing = @($existing | Where-Object {
+        $d = $_
+        $mf = Join-Path $d.FullName '_manifest.csv'
+        if (-not (Test-Path -LiteralPath $mf)) { return $false }
+        $m = @(Import-Csv -LiteralPath $mf)
+        $same = @($m | Where-Object { $discSet.ContainsKey($_.File) -and [long]$_.Bytes -eq $discSet[$_.File] }).Count -eq $m.Count
+        if ($same -and (Test-Path -LiteralPath (Join-Path $d.FullName '_COMPLETE.txt'))) { $same = $m.Count -eq $rows.Count }
+        if (-not $same) { Write-Log "資料夾指紋相同但檔案清單不符，不視為同一張碟：$($d.FullName)" 'WARN' }
+        $same
+    })
     $hit = $existing | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName '_COMPLETE.txt') } | Select-Object -First 1
     if (-not $hit) { $hit = $existing | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName '_PARTIAL.txt') } | Select-Object -First 1 }
     if ($hit -and $hit.FullName -ne $dest) {
