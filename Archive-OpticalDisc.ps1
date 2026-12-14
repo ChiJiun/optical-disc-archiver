@@ -279,6 +279,15 @@ function Invoke-ArchiveDisc {
     $safeLabel = ($label -replace '[\\/:*?"<>|]', '_').Trim()
     if (-not $safeLabel) { $safeLabel = 'NoLabel' }
     $dest   = Join-Path $DestRoot (Join-Path $category ('{0}_{1}' -f $safeLabel, $fp))
+    # 依指紋找整個保存區（<類別>\<卷標>_<指紋>）：分類或卷標規則改過時，同一張碟仍視為已保存／沿用原資料夾續傳
+    $existing = @(Get-ChildItem -LiteralPath $DestRoot -Directory | Where-Object { $_.Name -notlike '_*' } |
+        ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory -Filter "*_$fp" })
+    $hit = $existing | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName '_COMPLETE.txt') } | Select-Object -First 1
+    if (-not $hit) { $hit = $existing | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName '_PARTIAL.txt') } | Select-Object -First 1 }
+    if ($hit -and $hit.FullName -ne $dest) {
+        Write-Log "同指紋 $fp 已有保存資料夾，沿用：$($hit.FullName)（依目前規則應為 $dest）"
+        $dest = $hit.FullName
+    }
     $marker = Join-Path $dest '_COMPLETE.txt'
 
     if (Test-Path -LiteralPath $marker) {
