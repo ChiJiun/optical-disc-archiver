@@ -19,7 +19,7 @@ $ConfigFile = Join-Path $PSScriptRoot 'config.json'
 
 function Get-Config {
     # 讀取設定檔；檔案不存在或格式錯誤時使用預設值
-    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false; AutoEject = $true }
+    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false; AutoEject = $true; RescueFileSeconds = 300; RescueTotalMinutes = 60 }
     if (Test-Path -LiteralPath $ConfigFile) {
         try {
             $c = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -28,6 +28,8 @@ function Get-Config {
             if ($c.BufferMB) { $cfg.BufferMB = [int]$c.BufferMB }
             if ($null -ne $c.ReadBackVerify) { $cfg.ReadBackVerify = [bool]$c.ReadBackVerify }
             if ($null -ne $c.AutoEject) { $cfg.AutoEject = [bool]$c.AutoEject }
+            if ($c.RescueFileSeconds -and [int]$c.RescueFileSeconds -ge 30 -and [int]$c.RescueFileSeconds -le 3600) { $cfg.RescueFileSeconds = [int]$c.RescueFileSeconds }
+            if ($c.RescueTotalMinutes -and [int]$c.RescueTotalMinutes -ge 5 -and [int]$c.RescueTotalMinutes -le 600) { $cfg.RescueTotalMinutes = [int]$c.RescueTotalMinutes }
         }
         catch { }
     }
@@ -35,8 +37,8 @@ function Get-Config {
 }
 
 function Save-Config {
-    param([string]$DestRoot, [string[]]$Drives, [int]$BufferMB, [bool]$ReadBackVerify = $false, [bool]$AutoEject = $true)
-    $obj = [pscustomobject]@{ DestRoot = $DestRoot; Drives = @($Drives); BufferMB = $BufferMB; ReadBackVerify = $ReadBackVerify; AutoEject = $AutoEject }
+    param([string]$DestRoot, [string[]]$Drives, [int]$BufferMB, [bool]$ReadBackVerify = $false, [bool]$AutoEject = $true, [int]$RescueFileSeconds = 300, [int]$RescueTotalMinutes = 60)
+    $obj = [pscustomobject]@{ DestRoot = $DestRoot; Drives = @($Drives); BufferMB = $BufferMB; ReadBackVerify = $ReadBackVerify; AutoEject = $AutoEject; RescueFileSeconds = $RescueFileSeconds; RescueTotalMinutes = $RescueTotalMinutes }
     $obj | ConvertTo-Json | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
 }
 
@@ -69,10 +71,11 @@ function Get-ErrStatus($e) {
 }
 function Get-ErrStatusInfo([string]$s) {
     switch ($s) {
+        'recovered'       { @('重新插入後重讀成功（已收錄為完整檔案）', 'ok') }
         'rescued-full'    { @('救援成功（完整讀回）', 'ok') }
         'rescued-partial' { @('部分救回（壞區補 0，另存 _rescue）', 'warn') }
         'unreadable'      { @('救援後仍完全讀不到', 'bad') }
-        default           { @('已略過，待救援', 'warn') }
+        default           { @('已略過（清潔重插後仍失敗才救援）', 'warn') }
     }
 }
 
@@ -146,7 +149,7 @@ function Build-Html {
             'verifying' { @('#b45309', '#fef3c7', '保存已完成寫入，正在逐檔校驗，請稍候（完成後會顯示下一步）') }
             'skipped'  { @('#b45309', '#fef3c7', '這張光碟已保存過，請取出並換下一張') }
             'done'     { @('#0a7d2c', '#dcfce7', '本張已保存完成並校驗，可以取出並換下一張') }
-            'partial'  { @('#b45309', '#fef3c7', '部分保存：有檔案讀取失敗（已略過並記錄），可以取出並換下一張') }
+            'partial'  { if ($st.attempt -eq 'first') { @('#b45309', '#fef3c7', '部分保存：有檔案讀取失敗（已略過並記錄，尚未救援）。請清潔碟面或換光碟機後重新插入，仍讀不到才會救援') } else { @('#b45309', '#fef3c7', '部分保存：有檔案讀取失敗（已記錄），可以取出並換下一張') } }
             'failed'   { @('#b00020', '#fee2e2', '保存失敗，請看下方訊息，取出後重新插入會再試一次') }
             default    { @('#444', '#eee', "狀態：$($st.state)") }
         }
@@ -209,10 +212,10 @@ function Build-Html {
         if ($st -and $lastSum -gt 0) {
             [void]$h.Append("<p>上一次救援結果（<b>$(HtmlEnc $st.label)</b>）：<span class='ok'>完整救回 $([int]$st.rescue_ok)</span>、<span class='warn'>部分救回 $([int]$st.rescue_partial)</span>、<span class='bad'>完全讀不到 $([int]$st.rescue_failed)</span>、未救援 $([int]$st.rescue_skipped)</p>")
         }
-        else { [void]$h.Append('<p>目前沒有進行中的救援。第一輪讀取失敗的檔案會先略過，全部讀完後才統一救援一次。</p>') }
+        else { [void]$h.Append('<p>目前沒有進行中的救援。第一次讀取失敗的檔案只會略過並記錄；清潔碟面（或換光碟機）重新插入後仍讀不到，才會進行救援。</p>') }
     }
     $errCsvR = Join-Path $DestRoot '_catalog\errors.csv'
-    $cnt = [ordered]@{ 'skipped' = 0; 'rescued-full' = 0; 'rescued-partial' = 0; 'unreadable' = 0 }
+    $cnt = [ordered]@{ 'skipped' = 0; 'recovered' = 0; 'rescued-full' = 0; 'rescued-partial' = 0; 'unreadable' = 0 }
     if (Test-Path -LiteralPath $errCsvR) {
         foreach ($e in @(Import-Csv -LiteralPath $errCsvR)) {
             $k = Get-ErrStatus $e
@@ -237,7 +240,7 @@ function Build-Html {
         [void]$h.Append('<li><b>換另一台光碟機重讀</b>（不同廠牌、或內建 SATA 光碟機）：不同機器對壞區的容忍度不同，常能讀回原本讀不到的檔案。換機後到<a href="/settings">設定頁</a>勾選新的光碟機代號。</li>')
         [void]$h.Append('<li><b>檢查供電與接線</b>：USB 光碟機供電不足會造成讀取錯誤。請直接插在電腦主機的 USB 埠，不要經過集線器或延長線，必要時使用雙頭供電線。</li>')
         [void]$h.Append('<li><b>光碟機或碟片過熱時先放涼</b>再試，碟片放平、不要彎折。</li>')
-        [void]$h.Append('<li><b>重新插入後</b>，腳本只會補讀失敗的檔案（已保存的不重讀），並再各救援一次。</li>')
+        [void]$h.Append('<li><b>重新插入後</b>，腳本只會補讀失敗的檔案（已保存的不重讀）；讀成功的會直接收錄，<b>仍讀不到的才會進行救援</b>。重插前建議先備份 _rescue 資料夾（新結果較差時舊的會保留，但備份最保險）。</li>')
         [void]$h.Append('<li><b>仍讀不到的檔案</b>改從來源補資料（例如重新下載當日資料）；<code>_rescue\</code> 內補 0 的檔案不可當完整資料。</li>')
         [void]$h.Append('<li>自燒光碟染料老化時會越讀越差：<b>先處理其他碟</b>，這張留到最後再試。</li>')
         [void]$h.Append('</ol></div>')
@@ -333,14 +336,18 @@ function Build-Settings {
     $vChk = if ($cfg.ReadBackVerify) { 'checked' } else { '' }
     [void]$h.Append('</div><div class="card"><h2>校驗方式</h2><p><label><input type="checkbox" name="verify" ' + $vChk + '> 保存後回讀外接硬碟逐檔校驗（較慢，能偵測寫入錯誤）</label></p><p>不勾選為快速保存：只確認檔案大小，不回讀硬碟。</p></div>')
     $eChk = if ($cfg.AutoEject) { 'checked' } else { '' }
-    [void]$h.Append('<div class="card"><h2>自動退片</h2><p><label><input type="checkbox" name="eject" ' + $eChk + '> 完整保存成功（或已保存過）後自動退出光碟</label></p><p>部分保存或失敗時不會退片。</p></div><button type="submit">儲存設定</button></form>')
+    [void]$h.Append('<div class="card"><h2>自動退片</h2><p><label><input type="checkbox" name="eject" ' + $eChk + '> 保存完成（含已保存過、部分保存）後自動退出光碟</label></p><p>部分保存時退片是為了讓你清潔碟面後重新插入；失敗時不會退片。</p></div>')
+    [void]$h.Append('<div class="card"><h2>資料救援上限</h2><p>第一次讀取失敗的檔案只會略過；清潔碟面或換光碟機重新插入後仍讀不到，才會救援。救援不會無限進行，達到下列任一上限就停止。</p>')
+    [void]$h.Append("<p>單一檔案最多 <input type='text' name='rescue_file' value='$(HtmlEnc $cfg.RescueFileSeconds)' style='width:80px'> 秒（30～3600）</p>")
+    [void]$h.Append("<p>整張光碟最多 <input type='text' name='rescue_total' value='$(HtmlEnc $cfg.RescueTotalMinutes)' style='width:80px'> 分鐘（5～600）</p>")
+    [void]$h.Append('<p>上限越長，壞區附近能讀回的資料越多，但光碟機也會一直在壞區反覆嘗試、磨損碟片與光碟機。</p></div><button type="submit">儲存設定</button></form>')
     [void]$h.Append('<p style="color:#888;font-size:12px">設定會在監看程式下一次輪詢（約 5 秒內）套用。正在保存中的光碟會照原設定完成。</p>')
     [void]$h.Append('</body></html>')
     $h.ToString()
 }
 
 function Parse-Form([string]$body) {
-    $r = @{ dest = ''; drives = @(); verify = ''; eject = '' }
+    $r = @{ dest = ''; drives = @(); verify = ''; eject = ''; rescue_file = ''; rescue_total = '' }
     foreach ($pair in $body.Split('&')) {
         if (-not $pair) { continue }
         $kv = $pair.Split('=', 2)
@@ -350,6 +357,8 @@ function Parse-Form([string]$body) {
         if ($k -eq 'drive') { $r.drives += $v }
         if ($k -eq 'verify') { $r.verify = $v }
         if ($k -eq 'eject') { $r.eject = $v }
+        if ($k -eq 'rescue_file') { $r.rescue_file = $v }
+        if ($k -eq 'rescue_total') { $r.rescue_total = $v }
     }
     $r
 }
@@ -388,12 +397,16 @@ try {
                     $cfgNow = Get-Config
                     $verifyOn = [bool]$form.verify
                     $ejectOn = [bool]$form.eject
-                    Save-Config -DestRoot $dest -Drives $drives -BufferMB $cfgNow.BufferMB -ReadBackVerify $verifyOn -AutoEject $ejectOn
-                    $saved = [pscustomobject]@{ DestRoot = $dest; Drives = $drives; BufferMB = $cfgNow.BufferMB; ReadBackVerify = $verifyOn; AutoEject = $ejectOn }
+                    # 救援上限：必須是範圍內的整數
+                    $rf = 0; $rt = 0
+                    if (-not [int]::TryParse($form.rescue_file.Trim(), [ref]$rf) -or $rf -lt 30 -or $rf -gt 3600) { throw '單一檔案救援上限請填 30～3600 之間的整數（秒）。' }
+                    if (-not [int]::TryParse($form.rescue_total.Trim(), [ref]$rt) -or $rt -lt 5 -or $rt -gt 600) { throw '整張光碟救援上限請填 5～600 之間的整數（分鐘）。' }
+                    Save-Config -DestRoot $dest -Drives $drives -BufferMB $cfgNow.BufferMB -ReadBackVerify $verifyOn -AutoEject $ejectOn -RescueFileSeconds $rf -RescueTotalMinutes $rt
+                    $saved = [pscustomobject]@{ DestRoot = $dest; Drives = $drives; BufferMB = $cfgNow.BufferMB; ReadBackVerify = $verifyOn; AutoEject = $ejectOn; RescueFileSeconds = $rf; RescueTotalMinutes = $rt }
                     $html = Build-Settings -Message "已儲存：保存位置 $dest，監看 $(if ($drives.Count) { $drives -join '、' } else { '全部光碟機' })" -Current $saved
                 }
                 catch {
-                    $html = Build-Settings -Message $_.Exception.Message -IsError $true -Current ([pscustomobject]@{ DestRoot = $form.dest; Drives = @($form.drives); BufferMB = 1; ReadBackVerify = [bool]$form.verify; AutoEject = [bool]$form.eject })
+                    $html = Build-Settings -Message $_.Exception.Message -IsError $true -Current ([pscustomobject]@{ DestRoot = $form.dest; Drives = @($form.drives); BufferMB = 1; ReadBackVerify = [bool]$form.verify; AutoEject = [bool]$form.eject; RescueFileSeconds = $form.rescue_file; RescueTotalMinutes = $form.rescue_total })
                 }
             }
             else {

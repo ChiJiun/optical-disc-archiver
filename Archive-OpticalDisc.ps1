@@ -31,14 +31,15 @@ $script:DriveFilter = @()
 $script:BufferMB    = 1
 $script:ReadBackVerify = $false
 $script:AutoEject = $true
-$ReadAttempts = 1   # 第一輪讀取：單一檔案讀取失敗就先跳過（壞檔重試只會讓光碟機卡很久），全部讀完後再統一救援一次
-# 最後救援（每個失敗檔案只嘗試一次，逐磁區讀取，壞磁區補 0 並記錄範圍）
-$RescueFileSeconds    = 300   # 單一檔案救援時間上限（秒）
-$RescueTotalMinutes   = 60    # 整張碟救援總時間上限（分鐘），超過後剩下的檔案不再救援
+$ReadAttempts = 1   # 單一檔案讀取失敗就先跳過（壞檔重試只會讓光碟機卡很久）
+# 兩階段：第一次插入讀失敗的檔案只略過並記錄，不救援；清潔碟面（或換光碟機）重新插入後仍讀不到，才進行救援
+# 救援（每個失敗檔案只嘗試一次，逐磁區讀取，壞磁區補 0 並記錄範圍）；上限可在設定頁調整（config.json）
+$script:RescueFileSeconds   = 300   # 單一檔案救援時間上限（秒）
+$script:RescueTotalMinutes  = 60    # 整張碟救援總時間上限（分鐘），超過後剩下的檔案不再救援
 $RescueMaxBadSectors  = 128   # 單一檔案累計壞磁區上限（2 KB 一個磁區），超過就停止該檔救援
 
 function Get-Config {
-    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false; AutoEject = $true }
+    $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false; AutoEject = $true; RescueFileSeconds = 300; RescueTotalMinutes = 60 }
     if (Test-Path -LiteralPath $ConfigFile) {
         try {
             $c = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -47,6 +48,9 @@ function Get-Config {
             if ($c.BufferMB) { $cfg.BufferMB = [int]$c.BufferMB }
             if ($null -ne $c.ReadBackVerify) { $cfg.ReadBackVerify = [bool]$c.ReadBackVerify }
             if ($null -ne $c.AutoEject) { $cfg.AutoEject = [bool]$c.AutoEject }
+            # 救援上限：單檔 30～3600 秒、整張碟 5～600 分鐘，超出範圍就用預設值
+            if ($c.RescueFileSeconds -and [int]$c.RescueFileSeconds -ge 30 -and [int]$c.RescueFileSeconds -le 3600) { $cfg.RescueFileSeconds = [int]$c.RescueFileSeconds }
+            if ($c.RescueTotalMinutes -and [int]$c.RescueTotalMinutes -ge 5 -and [int]$c.RescueTotalMinutes -le 600) { $cfg.RescueTotalMinutes = [int]$c.RescueTotalMinutes }
         }
         catch { }
     }
@@ -60,6 +64,8 @@ function Set-ActiveConfig {
     $script:BufferMB    = $cfg.BufferMB
     $script:ReadBackVerify = [bool]$cfg.ReadBackVerify
     $script:AutoEject   = [bool]$cfg.AutoEject
+    $script:RescueFileSeconds  = [int]$cfg.RescueFileSeconds
+    $script:RescueTotalMinutes = [int]$cfg.RescueTotalMinutes
 }
 
 function Write-Log {
@@ -309,6 +315,21 @@ function Invoke-RescueFile {
     }
 }
 
+# 由救援壞區對照檔（.badranges.txt）算出「確實讀回的位元組數」＝原始大小 − 所有壞區長度（含因時間上限未讀的部分）
+function Get-GoodBytes {
+    param([string]$MapFile)
+    try {
+        $size = 0L; $bad = 0L
+        foreach ($line in (Get-Content -LiteralPath $MapFile -Encoding UTF8)) {
+            if ($line -match '^原始大小：(\d+)') { $size = [long]$matches[1] }
+            elseif ($line -match '^偏移 \d+，長度 (\d+)') { $bad += [long]$matches[1] }
+        }
+        if ($size -le 0) { return -1L }
+        return ($size - $bad)
+    }
+    catch { return -1L }
+}
+
 # 每張碟的起訖時間：結束時（完整／部分／失敗）寫一行「開始、結束、耗時」，開始時另有「開始保存」一行，方便事後對照
 function Write-DiscTiming {
     param([string]$Kind, [string]$Label, [datetime]$Start)
@@ -469,6 +490,20 @@ function Invoke-ArchiveDisc {
     }
     $resumed = 0
     $failed = New-Object System.Collections.Generic.List[object]
+    # 這張碟是否為「重新插入」：上次留下 _PARTIAL.txt 代表已經失敗過一次，這次仍失敗才救援
+    $isRetry = Test-Path -LiteralPath (Join-Path $dest '_PARTIAL.txt')
+    # 先前記錄為失敗的檔案：這次若讀成功，要把紀錄更新為 recovered
+    $prevErr = @{}
+    try {
+        $errCsvPath = Join-Path $script:DestRoot '_catalog\errors.csv'
+        if (Test-Path -LiteralPath $errCsvPath) {
+            foreach ($pe in @(Import-Csv -LiteralPath $errCsvPath -Encoding UTF8)) {
+                if ($pe.Label -eq $label -and $pe.Status -ne 'recovered') { $prevErr[$pe.File] = $true }
+            }
+        }
+    }
+    catch { }
+    if ($isRetry) { Write-Log "重新插入：[$label] 只補讀上次失敗的檔案；這次仍讀不到的才會進行救援" 'WARN' }
     foreach ($r in $rows) {
         $target = Join-Path $dest $r.Rel
         if ($resume.ContainsKey($r.Rel) -and (Test-Path -LiteralPath $target) -and (Get-Item -LiteralPath $target).Length -eq $r.Size) {
@@ -525,28 +560,41 @@ function Invoke-ArchiveDisc {
                 if (-not $ok -and (Test-Path -LiteralPath $target)) { Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue }
             }
         }
+        if ($ok -and $prevErr.ContainsKey($r.Rel)) {
+            Write-Log "重讀成功：$($r.Rel) 已完整讀回並收錄（先前為失敗檔案）" 'INFO'
+            if (Test-Path -LiteralPath (Join-Path $dest ('_rescue\' + $r.Rel + '.partial'))) {
+                Write-Log "  註：_rescue\$($r.Rel).partial 為先前的部分救回結果，已被這份完整檔案取代，可自行清除" 'INFO'
+            }
+            Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $r.Rel -Bytes $r.Size -ErrorText '重新插入後重讀成功（完整讀回）' -Status 'recovered'
+        }
         if (-not $ok) {
-            Write-Log "讀取失敗，先略過此檔（全部讀完後會救援一次）：$($r.Rel)：$lastErr" 'ERROR'
+            $skipNote = if ($isRetry) { '全部讀完後會救援一次' } else { '第一次讀取失敗，不救援；清潔後重新插入仍失敗才會救援' }
+            Write-Log "讀取失敗，先略過此檔（$skipNote）：$($r.Rel)：$lastErr" 'ERROR'
             $failed.Add([pscustomobject]@{ File = $r.Rel; Bytes = $r.Size; Full = $r.Full; Error = $lastErr })
             # 立刻寫入紀錄（即使腳本之後被中途停止，也留得下來）
             Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $r.Rel -Bytes $r.Size -ErrorText $lastErr -Status 'skipped'
         }
     }
 
-    # 1b) 最後救援：第一輪全部讀完後，對每個讀取失敗的檔案各嘗試一次容錯讀取（逐磁區、壞磁區補 0）
+    # 1b) 救援：只有「重新插入後仍讀不到」的檔案才救援（第一次插入讀失敗只略過並記錄，讓使用者先清潔碟面或換光碟機）
+    #     對每個失敗檔案各嘗試一次容錯讀取（逐磁區、壞磁區補 0）
     #     完整讀回 → 放進正式位置並納入校驗；部分讀回 → 另存 _rescue\（附壞區範圍），仍列為失敗，不當作完整資料
-    if ($failed.Count -gt 0) {
+    #     已有舊的救援結果時，新結果讀回的內容較多才取代（舊的改名保留），否則保留舊的
+    if ($failed.Count -gt 0 -and -not $isRetry) {
+        Write-Log "第一次讀取：$($failed.Count) 個檔案讀取失敗，已略過並記錄，這次不救援。請取出光碟清潔碟面（或換光碟機／USB 埠）後重新插入；重新插入後仍讀不到的才會救援。" 'WARN'
+    }
+    if ($failed.Count -gt 0 -and $isRetry) {
         $rescueStart = Get-Date
         $rescueDir   = Join-Path $dest '_rescue'
         $stillFailed = New-Object System.Collections.Generic.List[object]
         $nTotal = $failed.Count; $nIdx = 0
         $nOk = 0; $nPart = 0; $nFail = 0; $nSkip = 0
         $rescueStartText = $rescueStart.ToString('yyyy-MM-ddTHH:mm:ss')
-        Write-Log "第一輪結束：$nTotal 個檔案讀取失敗，開始最後救援（每檔最多 $RescueFileSeconds 秒、總共最多 $RescueTotalMinutes 分鐘）" 'WARN'
+        Write-Log "重新插入後仍有 $nTotal 個檔案讀取失敗，開始救援（每檔最多 $($script:RescueFileSeconds) 秒、總共最多 $($script:RescueTotalMinutes) 分鐘）" 'WARN'
         foreach ($x in $failed) {
             $nIdx++
-            if (((Get-Date) - $rescueStart).TotalMinutes -ge $RescueTotalMinutes) {
-                Write-Log "救援總時間已達 $RescueTotalMinutes 分鐘，不再救援：$($x.File)" 'WARN'
+            if (((Get-Date) - $rescueStart).TotalMinutes -ge $script:RescueTotalMinutes) {
+                Write-Log "救援總時間已達 $($script:RescueTotalMinutes) 分鐘，不再救援：$($x.File)" 'WARN'
                 $x.Error = "$($x.Error)（未救援：超過救援總時間上限）"
                 $stillFailed.Add($x)
                 $nSkip++
@@ -558,38 +606,67 @@ function Invoke-ArchiveDisc {
                 state = 'rescuing'; message = "救援讀取 $nIdx/$nTotal：$($x.File)"
                 rescue_total = $nTotal; rescue_index = $nIdx; rescue_file = $x.File
                 rescue_started = $rescueStartText; rescue_file_started = (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss')
-                rescue_file_limit_sec = $RescueFileSeconds; rescue_total_limit_min = $RescueTotalMinutes
+                rescue_file_limit_sec = $script:RescueFileSeconds; rescue_total_limit_min = $script:RescueTotalMinutes
                 rescue_ok = $nOk; rescue_partial = $nPart; rescue_failed = $nFail; rescue_skipped = $nSkip
             }
             $partial = Join-Path $rescueDir ($x.File + '.partial')
+            $newPartial = $partial + '.new'     # 先寫到暫存檔，確認比舊結果好才取代，避免覆蓋掉先前較好的救援結果
             $res = $null
-            try { $res = Invoke-RescueFile -Source $x.Full -Target $partial -Size $x.Bytes -MaxSeconds $RescueFileSeconds -MaxBadSectors $RescueMaxBadSectors }
+            try { $res = Invoke-RescueFile -Source $x.Full -Target $newPartial -Size $x.Bytes -MaxSeconds $script:RescueFileSeconds -MaxBadSectors $RescueMaxBadSectors }
             catch { $x.Error = "$($x.Error)；救援執行失敗：$(($_.Exception.Message -replace '\s+', ' ').Trim())" }
+            $hasOld = Test-Path -LiteralPath $partial
             if ($res -and $res.Complete) {
                 $final = Join-Path $dest $x.File
                 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $final) | Out-Null
-                Move-Item -LiteralPath $partial -Destination $final -Force
+                Move-Item -LiteralPath $newPartial -Destination $final -Force
                 $srcHash[$x.File] = $res.Hash
                 $nOk++
                 Write-Log "救援成功（完整讀回）：$($x.File)（$($res.Seconds) 秒）"
                 Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $x.File -Bytes $x.Bytes -ErrorText "第一輪讀取失敗：$($x.Error)；救援後完整讀回" -Status 'rescued-full'
             }
             elseif ($res -and $res.Written -gt 0) {
-                $badTxt = @($res.Bad | ForEach-Object { '偏移 {0}，長度 {1}' -f $_.Offset, $_.Length })
                 $mapFile = $partial + '.badranges.txt'
-                @("來源：$($x.File)", "原始大小：$($x.Bytes)", "已寫入：$($res.Written)", "壞區（補 0，內容不可信）：") + $badTxt | Set-Content -LiteralPath $mapFile -Encoding UTF8
-                $x.Error = "$($x.Error)；救援：部分讀回 $($res.Written)/$($x.Bytes) 位元組，壞區 $($res.Bad.Count) 段，另存 _rescue\$($x.File).partial（壞區補 0，不可當完整資料）"
+                $newGood = [long]$x.Bytes - [long](($res.Bad | Measure-Object -Property Length -Sum).Sum)
+                $oldGood = if ($hasOld -and (Test-Path -LiteralPath $mapFile)) { Get-GoodBytes -MapFile $mapFile } else { -1L }
+                if ($hasOld -and $oldGood -ge $newGood) {
+                    # 這次讀回的內容不比上次多：保留上次的結果，丟掉這次的暫存檔
+                    Remove-Item -LiteralPath $newPartial -Force -ErrorAction SilentlyContinue
+                    Write-Log "救援結果沒有比上次好（這次 $newGood 位元組，上次 $oldGood 位元組），保留上次的結果：$($x.File)" 'WARN'
+                    $x.Error = "$($x.Error)；救援：這次讀回 $newGood 位元組，未超過上次的 $oldGood，保留上次結果於 _rescue\$($x.File).partial（壞區補 0，不可當完整資料）"
+                }
+                else {
+                    if ($hasOld) {
+                        # 舊結果改名保留（帶時間），不刪除
+                        $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
+                        Move-Item -LiteralPath $partial -Destination ($partial + ".$ts.old") -Force
+                        if (Test-Path -LiteralPath $mapFile) { Move-Item -LiteralPath $mapFile -Destination ($partial + ".$ts.old.badranges.txt") -Force }
+                        Write-Log "新的救援結果讀回較多（這次 $newGood 位元組，上次 $oldGood 位元組），舊結果已改名保留為 .$ts.old：$($x.File)" 'INFO'
+                    }
+                    Move-Item -LiteralPath $newPartial -Destination $partial -Force
+                    $badTxt = @($res.Bad | ForEach-Object { '偏移 {0}，長度 {1}' -f $_.Offset, $_.Length })
+                    @("來源：$($x.File)", "原始大小：$($x.Bytes)", "已寫入：$($res.Written)", "壞區（補 0，內容不可信）：") + $badTxt | Set-Content -LiteralPath $mapFile -Encoding UTF8
+                    $x.Error = "$($x.Error)；救援：部分讀回 $($res.Written)/$($x.Bytes) 位元組，壞區 $($res.Bad.Count) 段，另存 _rescue\$($x.File).partial（壞區補 0，不可當完整資料）"
+                }
                 $nPart++
                 Write-Log "救援部分成功：$($x.File)，壞區 $($res.Bad.Count) 段（$($res.Seconds) 秒），另存於 _rescue" 'WARN'
                 Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $x.File -Bytes $x.Bytes -ErrorText $x.Error -Status 'rescued-partial'
                 $stillFailed.Add($x)
             }
             else {
-                if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue }
-                $x.Error = "$($x.Error)；救援後仍完全讀不到"
-                $nFail++
-                Write-Log "救援失敗（完全讀不到）：$($x.File)" 'ERROR'
-                Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $x.File -Bytes $x.Bytes -ErrorText $x.Error -Status 'unreadable'
+                if (Test-Path -LiteralPath $newPartial) { Remove-Item -LiteralPath $newPartial -Force -ErrorAction SilentlyContinue }
+                if ($hasOld) {
+                    # 這次完全讀不到，但先前有部分救援結果：仍保留，狀態維持部分救回
+                    $x.Error = "$($x.Error)；這次救援完全讀不到，保留先前部分救回的結果於 _rescue\$($x.File).partial（壞區補 0，不可當完整資料）"
+                    $nPart++
+                    Write-Log "救援這次完全讀不到，保留先前的部分結果：$($x.File)" 'WARN'
+                    Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $x.File -Bytes $x.Bytes -ErrorText $x.Error -Status 'rescued-partial'
+                }
+                else {
+                    $x.Error = "$($x.Error)；救援後仍完全讀不到"
+                    $nFail++
+                    Write-Log "救援失敗（完全讀不到）：$($x.File)" 'ERROR'
+                    Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $x.File -Bytes $x.Bytes -ErrorText $x.Error -Status 'unreadable'
+                }
                 $stillFailed.Add($x)
             }
         }
@@ -629,7 +706,7 @@ function Invoke-ArchiveDisc {
             "光碟：$label（來源 $DriveLetter，類別 $category，指紋 $fp）"
             "開始時間：$($discStart.ToString('yyyy-MM-dd HH:mm:ss'))"
             "保存時間：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')（結束）"
-            "狀態：部分保存，$($failed.Count) 個檔案讀取失敗已略過，其餘檔案已保存並校驗"
+            $(if ($isRetry) { "狀態：部分保存（重新插入後仍失敗，已救援），$($failed.Count) 個檔案仍讀取失敗，其餘檔案已保存並校驗" } else { "狀態：部分保存（第一次讀取，尚未救援），$($failed.Count) 個檔案讀取失敗已略過，其餘檔案已保存並校驗" })
             ''
             '讀取失敗的檔案：'
         )
@@ -637,15 +714,22 @@ function Invoke-ArchiveDisc {
         $partLines += @(
             ''
             '建議（實體處理）：取出光碟檢查並清潔碟面（柔軟無塵布，從中心向外直線輕擦）、換另一台光碟機或換 USB 埠後重新插入；'
-            '重新插入只會補讀上面失敗的檔案。詳見 README.md「光碟讀不到時怎麼辦」。_rescue\ 內補 0 的檔案不可當完整資料。'
+            '重新插入只會補讀上面失敗的檔案；重新插入後仍讀不到的才會進行救援。詳見 README.md「光碟讀不到時怎麼辦」。_rescue\ 內補 0 的檔案不可當完整資料。'
         )
         $partLines | Set-Content -LiteralPath (Join-Path $dest '_PARTIAL.txt') -Encoding UTF8
 
         # 失敗紀錄已在失敗當下與救援後寫入 _catalog\errors.csv（Set-ErrorRecord），這裡不需要再寫
-        Write-Log "部分保存：[$label] 有 $($failed.Count) 個檔案讀取失敗（含救援後仍失敗），已記錄於 _catalog\errors.csv 與該碟的 _PARTIAL.txt，部分救回的內容在 _rescue\" 'ERROR'
+        if ($isRetry) {
+            Write-Log "部分保存：[$label] 重新插入後仍有 $($failed.Count) 個檔案讀取失敗（已救援），已記錄於 _catalog\errors.csv 與該碟的 _PARTIAL.txt，部分救回的內容在 _rescue\" 'ERROR'
+        }
+        else {
+            Write-Log "部分保存：[$label] 第一次讀取有 $($failed.Count) 個檔案讀取失敗（已略過、尚未救援），已記錄於 _catalog\errors.csv 與該碟的 _PARTIAL.txt" 'ERROR'
+        }
         Write-DiscTiming '結束保存（部分）' $label $discStart
-        Write-Log "建議：取出光碟檢查並清潔碟面、換另一台光碟機或換 USB 埠後重新插入，重新插入只會補讀失敗的檔案（詳見 README「光碟讀不到時怎麼辦」）" 'WARN'
-        Set-Status @{ state = 'partial'; message = "部分保存：$label，$($failed.Count) 個檔案讀取失敗（已記錄），其餘已保存" }
+        Write-Log "建議：取出光碟檢查並清潔碟面、換另一台光碟機或換 USB 埠後重新插入，重新插入只會補讀失敗的檔案，仍讀不到才會救援（詳見 README「光碟讀不到時怎麼辦」）" 'WARN'
+        $partMsg = if ($isRetry) { "部分保存：$label，重新插入後仍有 $($failed.Count) 個檔案讀取失敗（已救援並記錄），其餘已保存" }
+                   else { "部分保存：$label，$($failed.Count) 個檔案讀取失敗（已略過並記錄，尚未救援）。請清潔碟面或換光碟機後重新插入，仍失敗才會救援" }
+        Set-Status @{ state = 'partial'; message = $partMsg; attempt = $(if ($isRetry) { 'retry' } else { 'first' }) }
         return
     }
     if ($resumed -gt 0) { Write-Log "續傳：[$label] 略過上次已保存的 $resumed 個檔案" }
@@ -691,7 +775,7 @@ function Invoke-ArchiveDisc {
 
 # ---- 主流程 ----
 if (-not (Test-Path -LiteralPath $ConfigFile)) {
-    [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false; AutoEject = $true } |
+    [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false; AutoEject = $true; RescueFileSeconds = 300; RescueTotalMinutes = 60 } |
         ConvertTo-Json | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
 }
 Set-ActiveConfig
@@ -734,8 +818,8 @@ do {
             try {
                 Invoke-ArchiveDisc -DriveLetter $disc.DeviceID
                 $seen[$key] = 'done'
-                # 只有完整保存（done）或先前已完整保存（skipped）才退片；部分保存或失敗時留在光碟機
-                if ($script:AutoEject -and $script:St['state'] -in @('done', 'skipped')) {
+                # 完整保存（done）、先前已完整保存（skipped）、部分保存（partial，方便取出清潔碟面後重插）都會退片；失敗時留在光碟機
+                if ($script:AutoEject -and $script:St['state'] -in @('done', 'skipped', 'partial')) {
                     Invoke-EjectDisc -DriveLetter $disc.DeviceID
                 }
             }
