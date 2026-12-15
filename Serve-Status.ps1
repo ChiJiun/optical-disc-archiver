@@ -58,11 +58,46 @@ function HtmlEnc([object]$v) { [System.Net.WebUtility]::HtmlEncode([string]$v) }
 
 function Format-GB([double]$bytes) { '{0:N2} GB' -f ($bytes / 1GB) }
 
+function ConvertTo-DateOrNull([object]$v) {
+    if (-not $v) { return $null }
+    try { [datetime]::Parse([string]$v) } catch { $null }
+}
+
+# 讀取失敗檔案的狀態（errors.csv 的 Status 欄；舊紀錄沒有此欄，視為 skipped）
+function Get-ErrStatus($e) {
+    if ($e.PSObject.Properties.Name -contains 'Status' -and $e.Status) { [string]$e.Status } else { 'skipped' }
+}
+function Get-ErrStatusInfo([string]$s) {
+    switch ($s) {
+        'rescued-full'    { @('救援成功（完整讀回）', 'ok') }
+        'rescued-partial' { @('部分救回（壞區補 0，另存 _rescue）', 'warn') }
+        'unreadable'      { @('救援後仍完全讀不到', 'bad') }
+        default           { @('已略過，待救援', 'warn') }
+    }
+}
+
+# 階段名稱（status.json 的 state）轉成中文顯示
+function Get-StateText([string]$s) {
+    switch ($s) {
+        'idle'      { '待機（等待插入光碟）' }
+        'detected'  { '偵測到光碟' }
+        'copying'   { '保存中（讀取光碟）' }
+        'rescuing'  { '資料救援中' }
+        'verifying' { '校驗中' }
+        'skipped'   { '已保存過，略過' }
+        'done'      { '已完成' }
+        'partial'   { '部分保存' }
+        'failed'    { '失敗' }
+        default     { $s }
+    }
+}
+
 $PageStyle = @'
 <style>
 body{font-family:"Microsoft JhengHei",sans-serif;margin:24px;background:#fafafa;color:#222}
 .card{background:#fff;border:1px solid #ddd;border-radius:8px;padding:16px;margin-bottom:16px}
-.ok{color:#0a7d2c}.bad{color:#b00020}table{border-collapse:collapse;width:100%}
+.ok{color:#0a7d2c}.bad{color:#b00020}.warn{color:#b45309}table{border-collapse:collapse;width:100%}
+.fill.rescue{background:#7c3aed}
 td,th{border-bottom:1px solid #eee;padding:6px 8px;text-align:left;font-size:14px}
 .bar{background:#eee;border-radius:4px;height:18px;overflow:hidden}.fill{background:#3b82f6;height:100%}
 pre{background:#111;color:#ddd;padding:12px;border-radius:6px;font-size:12px;overflow:auto}
@@ -78,10 +113,17 @@ function Build-Html {
     $now = Get-Date
 
     # 監看程式是否還活著（心跳 30 秒內）
+    # 光碟機卡在壞區讀取時，心跳可能好幾分鐘沒更新；只要監看程式的程序還在，就視為執行中（另外標示久未更新）
     $alive = $false
+    $age = 0
+    $stalled = $false
     if ($st -and $st.heartbeat) {
         $age = ($now - [datetime]::Parse($st.heartbeat)).TotalSeconds
         $alive = ($age -lt 30)
+        if (-not $alive -and $st.watcher_pid) {
+            $wp = Get-Process -Id ([int]$st.watcher_pid) -ErrorAction SilentlyContinue
+            if ($wp -and $wp.ProcessName -match 'powershell|pwsh') { $alive = $true; $stalled = $true }
+        }
     }
 
     $h = New-Object System.Text.StringBuilder
@@ -100,6 +142,7 @@ function Build-Html {
             'idle'     { @('#1d4ed8', '#dbeafe', '請插入下一張光碟（監看中，插入後會自動保存）') }
             'detected' { @('#1d4ed8', '#dbeafe', '偵測到光碟，準備開始保存…') }
             'copying'  { @('#b45309', '#fef3c7', '保存中，請勿取出光碟') }
+            'rescuing' { @('#6d28d9', '#ede9fe', '資料救援中：正在嘗試救回讀取失敗的檔案，請勿取出光碟（詳見下方「資料救援」）') }
             'verifying' { @('#b45309', '#fef3c7', '保存已完成寫入，正在逐檔校驗，請稍候（完成後會顯示下一步）') }
             'skipped'  { @('#b45309', '#fef3c7', '這張光碟已保存過，請取出並換下一張') }
             'done'     { @('#0a7d2c', '#dcfce7', '本張已保存完成並校驗，可以取出並換下一張') }
@@ -116,9 +159,11 @@ function Build-Html {
         [void]$h.Append('<p class="bad">找不到狀態檔，監看程式可能從未執行。</p>')
     }
     else {
-        $aliveText = if ($alive) { '<span class="ok">執行中</span>' } else { '<span class="bad">未執行或已停止</span>' }
+        $aliveText = if ($stalled) { "<span class='warn'>執行中，但已 $([math]::Round($age)) 秒沒更新（光碟機可能正卡在壞區讀取，請耐心等待）</span>" }
+                     elseif ($alive) { '<span class="ok">執行中</span>' }
+                     else { '<span class="bad">未執行或已停止</span>' }
         [void]$h.Append("<p>狀態：$aliveText（模式：$(HtmlEnc $st.mode)，PID：$(HtmlEnc $st.watcher_pid)）</p>")
-        [void]$h.Append("<p>目前階段：<b>$(HtmlEnc $st.state)</b>")
+        [void]$h.Append("<p>目前階段：<b>$(HtmlEnc (Get-StateText ([string]$st.state)))</b>")
         if ($st.drive) { [void]$h.Append("，光碟機 $(HtmlEnc $st.drive)，卷標 [$(HtmlEnc $st.label)]") }
         [void]$h.Append('</p>')
 
@@ -136,6 +181,67 @@ function Build-Html {
         if ($st.message) { [void]$h.Append("<p>訊息：$(HtmlEnc $st.message)</p>") }
     }
     [void]$h.Append('</div>')
+
+    # 資料救援（獨立區塊）：救援中顯示即時進度；平常顯示讀取失敗檔案各狀態的統計
+    [void]$h.Append('<div class="card" style="border-color:#c4b5fd"><h2>資料救援</h2>')
+    if ($st -and $alive -and $st.state -eq 'rescuing') {
+        $tot = [int]$st.rescue_total
+        if ($tot -gt 0) {
+            $nOk = [int]$st.rescue_ok; $nPart = [int]$st.rescue_partial; $nBad = [int]$st.rescue_failed; $nSkip = [int]$st.rescue_skipped
+            $done = $nOk + $nPart + $nBad + $nSkip
+            $pct  = [math]::Min(100, 100.0 * $done / $tot)
+            $t0 = ConvertTo-DateOrNull $st.rescue_started
+            $f0 = ConvertTo-DateOrNull $st.rescue_file_started
+            [void]$h.Append("<p style='color:#6d28d9;font-weight:bold'>救援進行中：第 $(HtmlEnc $st.rescue_index) / $tot 個檔案</p>")
+            [void]$h.Append("<div class='bar'><div class='fill rescue' style='width:$([math]::Round($pct,1))%'></div></div>")
+            [void]$h.Append("<p>目前檔案：<b>$(HtmlEnc $st.rescue_file)</b></p>")
+            $timeText = ''
+            if ($f0) { $timeText += "本檔已花 $([math]::Round(($now - $f0).TotalSeconds)) 秒（上限 $(HtmlEnc $st.rescue_file_limit_sec) 秒）" }
+            if ($t0) { $timeText += "；整張碟已花 $([math]::Round(($now - $t0).TotalMinutes,1)) 分鐘（上限 $(HtmlEnc $st.rescue_total_limit_min) 分鐘）" }
+            if ($timeText) { [void]$h.Append("<p>$timeText</p>") }
+            [void]$h.Append("<p>已處理 $done / $tot：<span class='ok'>完整救回 $nOk</span>、<span class='warn'>部分救回 $nPart</span>、<span class='bad'>完全讀不到 $nBad</span>、未救援（超過時間上限）$nSkip；尚未處理 $($tot - $done)</p>")
+        }
+        elseif ($st.message) { [void]$h.Append("<p style='color:#6d28d9;font-weight:bold'>救援進行中：$(HtmlEnc $st.message)</p>") }
+        else { [void]$h.Append("<p style='color:#6d28d9;font-weight:bold'>救援進行中…</p>") }
+    }
+    else {
+        $lastSum = [int]$st.rescue_ok + [int]$st.rescue_partial + [int]$st.rescue_failed + [int]$st.rescue_skipped
+        if ($st -and $lastSum -gt 0) {
+            [void]$h.Append("<p>上一次救援結果（<b>$(HtmlEnc $st.label)</b>）：<span class='ok'>完整救回 $([int]$st.rescue_ok)</span>、<span class='warn'>部分救回 $([int]$st.rescue_partial)</span>、<span class='bad'>完全讀不到 $([int]$st.rescue_failed)</span>、未救援 $([int]$st.rescue_skipped)</p>")
+        }
+        else { [void]$h.Append('<p>目前沒有進行中的救援。第一輪讀取失敗的檔案會先略過，全部讀完後才統一救援一次。</p>') }
+    }
+    $errCsvR = Join-Path $DestRoot '_catalog\errors.csv'
+    $cnt = [ordered]@{ 'skipped' = 0; 'rescued-full' = 0; 'rescued-partial' = 0; 'unreadable' = 0 }
+    if (Test-Path -LiteralPath $errCsvR) {
+        foreach ($e in @(Import-Csv -LiteralPath $errCsvR)) {
+            $k = Get-ErrStatus $e
+            if ($cnt.Contains($k)) { $cnt[$k]++ } else { $cnt['skipped']++ }
+        }
+    }
+    [void]$h.Append('<table><tr><th>失敗檔案狀態（全部紀錄）</th><th>檔數</th></tr>')
+    foreach ($k in $cnt.Keys) {
+        $info = Get-ErrStatusInfo $k
+        [void]$h.Append("<tr><td class='$($info[1])'>$(HtmlEnc $info[0])</td><td>$($cnt[$k])</td></tr>")
+    }
+    [void]$h.Append('</table>')
+    [void]$h.Append('<p style="color:#888;font-size:12px">部分救回的檔案在該碟資料夾的 _rescue\ 內（壞區補 0），不是完整資料。</p>')
+    [void]$h.Append('</div>')
+
+    # 光碟讀不到時的實體處理建議：有讀取失敗的檔案、救援中或部分保存時顯示
+    $hasFail = (($cnt['skipped'] + $cnt['rescued-partial'] + $cnt['unreadable']) -gt 0)
+    if ($hasFail -or ($st -and (@('rescuing', 'partial', 'failed') -contains [string]$st.state))) {
+        [void]$h.Append('<div class="card" style="border-color:#fcd34d"><h2>光碟讀不到怎麼辦（實體處理建議）</h2><ol style="line-height:1.7;font-size:14px;margin:0;padding-left:20px">')
+        [void]$h.Append('<li><b>先讓這張碟跑完</b>，不要中途硬取出或反覆重插；等狀態變成「部分保存」再取出。</li>')
+        [void]$h.Append('<li><b>檢查並清潔碟面</b>：看有沒有指紋、灰塵、刮痕。用乾淨柔軟的無塵布，從中心向外沿直線輕擦（不要繞圈、不要用力）；髒污可用少量異丙醇（酒精），不要用溶劑。</li>')
+        [void]$h.Append('<li><b>換另一台光碟機重讀</b>（不同廠牌、或內建 SATA 光碟機）：不同機器對壞區的容忍度不同，常能讀回原本讀不到的檔案。換機後到<a href="/settings">設定頁</a>勾選新的光碟機代號。</li>')
+        [void]$h.Append('<li><b>檢查供電與接線</b>：USB 光碟機供電不足會造成讀取錯誤。請直接插在電腦主機的 USB 埠，不要經過集線器或延長線，必要時使用雙頭供電線。</li>')
+        [void]$h.Append('<li><b>光碟機或碟片過熱時先放涼</b>再試，碟片放平、不要彎折。</li>')
+        [void]$h.Append('<li><b>重新插入後</b>，腳本只會補讀失敗的檔案（已保存的不重讀），並再各救援一次。</li>')
+        [void]$h.Append('<li><b>仍讀不到的檔案</b>改從來源補資料（例如重新下載當日資料）；<code>_rescue\</code> 內補 0 的檔案不可當完整資料。</li>')
+        [void]$h.Append('<li>自燒光碟染料老化時會越讀越差：<b>先處理其他碟</b>，這張留到最後再試。</li>')
+        [void]$h.Append('</ol></div>')
+    }
 
     # 外接硬碟
     [void]$h.Append('<div class="card"><h2>保存位置磁碟</h2>')
@@ -170,10 +276,11 @@ function Build-Html {
     if (Test-Path -LiteralPath $errCsv) {
         $errs = @(Import-Csv -LiteralPath $errCsv)
         [void]$h.Append("<p>共 $($errs.Count) 筆（最近 50 筆）</p>")
-        [void]$h.Append('<table><tr><th>記錄時間</th><th>卷標</th><th>檔案</th><th>大小 (MB)</th><th>錯誤</th></tr>')
+        [void]$h.Append('<table><tr><th>記錄時間</th><th>卷標</th><th>檔案</th><th>大小 (MB)</th><th>狀態</th><th>錯誤</th></tr>')
         foreach ($e in @($errs | Select-Object -Last 50)) {
             $mb = [math]::Round([long]$e.Bytes / 1MB, 1)
-            [void]$h.Append("<tr><td>$(HtmlEnc $e.Recorded)</td><td>$(HtmlEnc $e.Label)</td><td>$(HtmlEnc $e.File)</td><td>$mb</td><td>$(HtmlEnc $e.Error)</td></tr>")
+            $info = Get-ErrStatusInfo (Get-ErrStatus $e)
+            [void]$h.Append("<tr><td>$(HtmlEnc $e.Recorded)</td><td>$(HtmlEnc $e.Label)</td><td>$(HtmlEnc $e.File)</td><td>$mb</td><td class='$($info[1])'>$(HtmlEnc $info[0])</td><td>$(HtmlEnc $e.Error)</td></tr>")
         }
         [void]$h.Append('</table>')
     }

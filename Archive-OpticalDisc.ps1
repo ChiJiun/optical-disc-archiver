@@ -309,6 +309,13 @@ function Invoke-RescueFile {
     }
 }
 
+# 每張碟的起訖時間：結束時（完整／部分／失敗）寫一行「開始、結束、耗時」，開始時另有「開始保存」一行，方便事後對照
+function Write-DiscTiming {
+    param([string]$Kind, [string]$Label, [datetime]$Start)
+    $end = Get-Date
+    Write-Log ('{0}：[{1}] 開始 {2}，結束 {3}，耗時 {4:N1} 分' -f $Kind, $Label, $Start.ToString('yyyy-MM-dd HH:mm:ss'), $end.ToString('yyyy-MM-dd HH:mm:ss'), ($end - $Start).TotalMinutes)
+}
+
 # 退出光碟（透過檔案總管的「退出」動作）；等待最多 15 秒確認光碟已退出，失敗只記錄警告
 function Invoke-EjectDisc {
     param([string]$DriveLetter)
@@ -374,6 +381,9 @@ function Invoke-Benchmark {
 function Invoke-ArchiveDisc {
     param([string]$DriveLetter)
 
+    $discStart = Get-Date
+    $script:DiscStart = $discStart   # 供主流程在失敗時寫入起訖時間
+
     if (-not (Test-Path -LiteralPath $DestRoot)) {
         throw "找不到保存根目錄 $DestRoot（外接硬碟是否已接上？）"
     }
@@ -438,6 +448,7 @@ function Invoke-ArchiveDisc {
     }
 
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    Write-Log ("開始保存：[{0}]（來源 {1}，{2} 檔，{3:N2} GB，開始時間 {4}）" -f $label, $DriveLetter, $rows.Count, ($need / 1GB), $discStart.ToString('yyyy-MM-dd HH:mm:ss'))
 
     # 1) 光碟只讀一次：邊讀邊寫入目的地，同時計算來源 SHA256
     $srcHash = @{}
@@ -445,7 +456,9 @@ function Invoke-ArchiveDisc {
     $copied    = 0L
     $lastTick  = Get-Date
     Set-Status @{ state = 'copying'; label = $label; drive = $DriveLetter; message = $null
-                  bytes_done = 0; bytes_total = $need; started_at = (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss') }
+                  bytes_done = 0; bytes_total = $need; started_at = (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss')
+                  rescue_total = 0; rescue_index = 0; rescue_file = $null
+                  rescue_ok = 0; rescue_partial = 0; rescue_failed = 0; rescue_skipped = 0 }
     $buf = New-Object byte[] ($BufferMB * 1MB)
     $buf2 = New-Object byte[] ($BufferMB * 1MB)
     # 續傳：上次部分保存留下的 _manifest.csv 記錄了已成功保存的檔案，這次不重讀
@@ -527,6 +540,8 @@ function Invoke-ArchiveDisc {
         $rescueDir   = Join-Path $dest '_rescue'
         $stillFailed = New-Object System.Collections.Generic.List[object]
         $nTotal = $failed.Count; $nIdx = 0
+        $nOk = 0; $nPart = 0; $nFail = 0; $nSkip = 0
+        $rescueStartText = $rescueStart.ToString('yyyy-MM-ddTHH:mm:ss')
         Write-Log "第一輪結束：$nTotal 個檔案讀取失敗，開始最後救援（每檔最多 $RescueFileSeconds 秒、總共最多 $RescueTotalMinutes 分鐘）" 'WARN'
         foreach ($x in $failed) {
             $nIdx++
@@ -534,10 +549,18 @@ function Invoke-ArchiveDisc {
                 Write-Log "救援總時間已達 $RescueTotalMinutes 分鐘，不再救援：$($x.File)" 'WARN'
                 $x.Error = "$($x.Error)（未救援：超過救援總時間上限）"
                 $stillFailed.Add($x)
+                $nSkip++
                 Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $x.File -Bytes $x.Bytes -ErrorText $x.Error -Status 'skipped'
                 continue
             }
-            Set-Status @{ state = 'rescuing'; message = "救援讀取 $nIdx/$nTotal：$($x.File)" }
+            # 救援進度（供 localhost 狀態頁的「資料救援」區塊顯示）
+            Set-Status @{
+                state = 'rescuing'; message = "救援讀取 $nIdx/$nTotal：$($x.File)"
+                rescue_total = $nTotal; rescue_index = $nIdx; rescue_file = $x.File
+                rescue_started = $rescueStartText; rescue_file_started = (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss')
+                rescue_file_limit_sec = $RescueFileSeconds; rescue_total_limit_min = $RescueTotalMinutes
+                rescue_ok = $nOk; rescue_partial = $nPart; rescue_failed = $nFail; rescue_skipped = $nSkip
+            }
             $partial = Join-Path $rescueDir ($x.File + '.partial')
             $res = $null
             try { $res = Invoke-RescueFile -Source $x.Full -Target $partial -Size $x.Bytes -MaxSeconds $RescueFileSeconds -MaxBadSectors $RescueMaxBadSectors }
@@ -547,6 +570,7 @@ function Invoke-ArchiveDisc {
                 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $final) | Out-Null
                 Move-Item -LiteralPath $partial -Destination $final -Force
                 $srcHash[$x.File] = $res.Hash
+                $nOk++
                 Write-Log "救援成功（完整讀回）：$($x.File)（$($res.Seconds) 秒）"
                 Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $x.File -Bytes $x.Bytes -ErrorText "第一輪讀取失敗：$($x.Error)；救援後完整讀回" -Status 'rescued-full'
             }
@@ -555,6 +579,7 @@ function Invoke-ArchiveDisc {
                 $mapFile = $partial + '.badranges.txt'
                 @("來源：$($x.File)", "原始大小：$($x.Bytes)", "已寫入：$($res.Written)", "壞區（補 0，內容不可信）：") + $badTxt | Set-Content -LiteralPath $mapFile -Encoding UTF8
                 $x.Error = "$($x.Error)；救援：部分讀回 $($res.Written)/$($x.Bytes) 位元組，壞區 $($res.Bad.Count) 段，另存 _rescue\$($x.File).partial（壞區補 0，不可當完整資料）"
+                $nPart++
                 Write-Log "救援部分成功：$($x.File)，壞區 $($res.Bad.Count) 段（$($res.Seconds) 秒），另存於 _rescue" 'WARN'
                 Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $x.File -Bytes $x.Bytes -ErrorText $x.Error -Status 'rescued-partial'
                 $stillFailed.Add($x)
@@ -562,12 +587,16 @@ function Invoke-ArchiveDisc {
             else {
                 if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue }
                 $x.Error = "$($x.Error)；救援後仍完全讀不到"
+                $nFail++
                 Write-Log "救援失敗（完全讀不到）：$($x.File)" 'ERROR'
                 Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $x.File -Bytes $x.Bytes -ErrorText $x.Error -Status 'unreadable'
                 $stillFailed.Add($x)
             }
         }
         $failed = $stillFailed
+        # 救援結束：清掉進行中的欄位，保留最後的結果數字供狀態頁顯示
+        Set-Status @{ rescue_total = 0; rescue_file = $null; rescue_index = 0
+                      rescue_ok = $nOk; rescue_partial = $nPart; rescue_failed = $nFail; rescue_skipped = $nSkip }
     }
     # 2) 逐檔校驗（目的地在硬碟上讀取，速度快）：存在、大小、SHA256
     # 校驗期間更新狀態（同時更新心跳），避免狀態頁誤判為已停止
@@ -598,16 +627,24 @@ function Invoke-ArchiveDisc {
         } | Export-Csv -LiteralPath (Join-Path $dest '_manifest.csv') -NoTypeInformation -Encoding UTF8
         $partLines = @(
             "光碟：$label（來源 $DriveLetter，類別 $category，指紋 $fp）"
-            "保存時間：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+            "開始時間：$($discStart.ToString('yyyy-MM-dd HH:mm:ss'))"
+            "保存時間：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')（結束）"
             "狀態：部分保存，$($failed.Count) 個檔案讀取失敗已略過，其餘檔案已保存並校驗"
             ''
             '讀取失敗的檔案：'
         )
         $partLines += @($failed | ForEach-Object { '{0}  錯誤：{1}' -f $_.File, $_.Error })
+        $partLines += @(
+            ''
+            '建議（實體處理）：取出光碟檢查並清潔碟面（柔軟無塵布，從中心向外直線輕擦）、換另一台光碟機或換 USB 埠後重新插入；'
+            '重新插入只會補讀上面失敗的檔案。詳見 README.md「光碟讀不到時怎麼辦」。_rescue\ 內補 0 的檔案不可當完整資料。'
+        )
         $partLines | Set-Content -LiteralPath (Join-Path $dest '_PARTIAL.txt') -Encoding UTF8
 
         # 失敗紀錄已在失敗當下與救援後寫入 _catalog\errors.csv（Set-ErrorRecord），這裡不需要再寫
         Write-Log "部分保存：[$label] 有 $($failed.Count) 個檔案讀取失敗（含救援後仍失敗），已記錄於 _catalog\errors.csv 與該碟的 _PARTIAL.txt，部分救回的內容在 _rescue\" 'ERROR'
+        Write-DiscTiming '結束保存（部分）' $label $discStart
+        Write-Log "建議：取出光碟檢查並清潔碟面、換另一台光碟機或換 USB 埠後重新插入，重新插入只會補讀失敗的檔案（詳見 README「光碟讀不到時怎麼辦」）" 'WARN'
         Set-Status @{ state = 'partial'; message = "部分保存：$label，$($failed.Count) 個檔案讀取失敗（已記錄），其餘已保存" }
         return
     }
@@ -638,6 +675,7 @@ function Invoke-ArchiveDisc {
         "fingerprint=$fp"
         "files=$($rows.Count)"
         "bytes=$need"
+        "started=$($discStart.ToString('o'))"
         "completed=$(Get-Date -Format o)"
         "verified=$(if ($script:ReadBackVerify) { 'yes' } else { 'no' })"
     ) | Set-Content -LiteralPath $marker -Encoding UTF8
@@ -646,6 +684,7 @@ function Invoke-ArchiveDisc {
     $doneMsg = "完成：[{0}]（{1} 檔，{2:N2} GB，耗時 {3:N1} 分，平均 {4:N2} MB/s，已校驗）" -f $label, $rows.Count, ($need / 1GB), ($sec / 60), ($need / 1MB / $sec)
     $doneMsg += if ($script:ReadBackVerify) { '' } else { '（快速保存，未回讀校驗）' }
     Write-Log ($doneMsg + " -> $dest")
+    Write-DiscTiming '結束保存（完整）' $label $discStart
     Update-Catalog
     Set-Status @{ state = 'done'; bytes_done = $need; message = $doneMsg }
 }
@@ -690,6 +729,7 @@ do {
         $present[$key] = $true
         if (-not $seen.ContainsKey($key)) {
             $seen[$key] = 'processing'
+            $script:DiscStart = $null
             Set-Status @{ state = 'detected'; drive = $disc.DeviceID; label = $disc.VolumeName; message = $null }
             try {
                 Invoke-ArchiveDisc -DriveLetter $disc.DeviceID
@@ -702,6 +742,7 @@ do {
             catch {
                 $seen[$key] = 'failed'
                 Write-Log "處理 $($disc.DeviceID) 失敗：$($_.Exception.Message)" 'ERROR'
+                if ($script:DiscStart) { Write-DiscTiming '結束保存（失敗）' $disc.VolumeName $script:DiscStart }
                 Set-Status @{ state = 'failed'; message = $_.Exception.Message }
             }
         }
