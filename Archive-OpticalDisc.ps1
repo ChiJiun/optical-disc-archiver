@@ -31,7 +31,11 @@ $script:DriveFilter = @()
 $script:BufferMB    = 1
 $script:ReadBackVerify = $false
 $script:AutoEject = $true
-$ReadAttempts = 3   # 單一檔案讀取失敗時的嘗試次數（含第一次）
+$ReadAttempts = 1   # 第一輪讀取：單一檔案讀取失敗就先跳過（壞檔重試只會讓光碟機卡很久），全部讀完後再統一救援一次
+# 最後救援（每個失敗檔案只嘗試一次，逐磁區讀取，壞磁區補 0 並記錄範圍）
+$RescueFileSeconds    = 300   # 單一檔案救援時間上限（秒）
+$RescueTotalMinutes   = 60    # 整張碟救援總時間上限（分鐘），超過後剩下的檔案不再救援
+$RescueMaxBadSectors  = 128   # 單一檔案累計壞磁區上限（2 KB 一個磁區），超過就停止該檔救援
 
 function Get-Config {
     $cfg = [pscustomobject]@{ DestRoot = 'F:\OpticalArchive'; Drives = @(); BufferMB = 1; ReadBackVerify = $false; AutoEject = $true }
@@ -185,6 +189,124 @@ function Update-Catalog {
 
     $discs | Sort-Object Category, Label | Export-Csv -LiteralPath (Join-Path $cat 'discs.csv') -NoTypeInformation -Encoding UTF8
     $files | Sort-Object Category, Label, File | Export-Csv -LiteralPath (Join-Path $cat 'files.csv') -NoTypeInformation -Encoding UTF8
+}
+
+# 讀取失敗紀錄：寫入 _catalog\errors.csv（同一張碟同一檔案只有一列，之後可更新狀態）
+# Status：skipped（第一輪略過）、rescued-full（救援後完整讀回）、rescued-partial（部分救回，壞區補 0 另存於 _rescue）、unreadable（救援後仍完全讀不到）
+function Set-ErrorRecord {
+    param([string]$Label, [string]$Source, [string]$Folder, [string]$File, [long]$Bytes, [string]$ErrorText, [string]$Status)
+    try {
+        $catDir = Join-Path $script:DestRoot '_catalog'
+        New-Item -ItemType Directory -Force -Path $catDir | Out-Null
+        $errCsv = Join-Path $catDir 'errors.csv'
+        $rows = @()
+        if (Test-Path -LiteralPath $errCsv) {
+            $rows = @(Import-Csv -LiteralPath $errCsv -Encoding UTF8)
+            foreach ($x in $rows) {
+                if (-not ($x.PSObject.Properties.Name -contains 'Status')) { Add-Member -InputObject $x -NotePropertyName Status -NotePropertyValue 'skipped' }
+            }
+        }
+        $row = $rows | Where-Object { $_.Label -eq $Label -and $_.File -eq $File } | Select-Object -First 1
+        if ($row) {
+            $row.Error = $ErrorText; $row.Status = $Status
+        }
+        else {
+            $rows += [pscustomobject]@{
+                Recorded = (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss'); Label = $Label; Source = $Source
+                Folder = $Folder; File = $File; Bytes = $Bytes; Error = $ErrorText; Status = $Status
+            }
+        }
+        $rows | Export-Csv -LiteralPath $errCsv -NoTypeInformation -Encoding UTF8
+    }
+    catch { Write-Log "寫入 errors.csv 失敗：$($_.Exception.Message)" 'WARN' }
+}
+
+# 救援讀取（每個檔案只呼叫一次）：先以 64 KB 區塊讀，失敗的區塊改逐磁區（2 KB）重讀，壞磁區補 0 並記錄範圍。
+# 先寫到 $Target（暫存的 .partial）；沒有任何壞磁區時 Complete = $true，呼叫端再移到正式位置。
+function Invoke-RescueFile {
+    param([string]$Source, [string]$Target, [long]$Size, [int]$MaxSeconds, [int]$MaxBadSectors)
+    $chunk = 64KB; $sector = 2048
+    $bad = New-Object System.Collections.Generic.List[object]
+    $badSectors = 0
+    $aborted = $false
+    $written = 0L
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $hasher = [System.Security.Cryptography.SHA256]::Create()
+    $in = $null; $out = $null
+    $lastTick = Get-Date
+    try {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Target) | Out-Null
+        $in  = [System.IO.FileStream]::new($Source, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 1)
+        $out = [System.IO.File]::Create($Target)
+        $buf = New-Object byte[] $chunk
+        $offset = 0L
+        while ($offset -lt $Size -and -not $aborted) {
+            $want = [int][Math]::Min($chunk, $Size - $offset)
+            $got = -1
+            try {
+                $in.Seek($offset, [IO.SeekOrigin]::Begin) | Out-Null
+                $got = 0
+                while ($got -lt $want) {
+                    $r = $in.Read($buf, $got, $want - $got)
+                    if ($r -le 0) { break }
+                    $got += $r
+                }
+            }
+            catch { $got = -1 }
+            if ($got -eq $want) {
+                $out.Write($buf, 0, $want)
+                [void]$hasher.TransformBlock($buf, 0, $want, $null, 0)
+                $written += $want
+                $offset += $want
+            }
+            else {
+                # 這個區塊讀不完整：逐磁區重讀
+                $pos = $offset; $end = $offset + $want
+                while ($pos -lt $end) {
+                    if ($sw.Elapsed.TotalSeconds -gt $MaxSeconds -or $badSectors -ge $MaxBadSectors) { $aborted = $true; break }
+                    $len = [int][Math]::Min($sector, $end - $pos)
+                    $g = -1
+                    try {
+                        $in.Seek($pos, [IO.SeekOrigin]::Begin) | Out-Null
+                        $g = $in.Read($buf, 0, $len)
+                    }
+                    catch { $g = -1 }
+                    if ($g -ne $len) {
+                        [Array]::Clear($buf, 0, $len)
+                        $badSectors++
+                        $last = if ($bad.Count -gt 0) { $bad[$bad.Count - 1] } else { $null }
+                        if ($last -and ($last.Offset + $last.Length) -eq $pos) { $last.Length += $len }
+                        else { $bad.Add([pscustomobject]@{ Offset = $pos; Length = [long]$len }) }
+                    }
+                    $out.Write($buf, 0, $len)
+                    [void]$hasher.TransformBlock($buf, 0, $len, $null, 0)
+                    $written += $len
+                    $pos += $len
+                    if (((Get-Date) - $lastTick).TotalSeconds -ge 3) { Set-Status @{}; $lastTick = Get-Date }
+                }
+                $offset = $pos
+            }
+            if ($sw.Elapsed.TotalSeconds -gt $MaxSeconds) { $aborted = $true }
+            if (((Get-Date) - $lastTick).TotalSeconds -ge 3) { Set-Status @{}; $lastTick = Get-Date }
+        }
+        if ($aborted -and $offset -lt $Size) {
+            # 因時間或壞磁區上限提早結束：其餘部分視為未讀取
+            $bad.Add([pscustomobject]@{ Offset = $offset; Length = [long]($Size - $offset) })
+        }
+        [void]$hasher.TransformFinalBlock($buf, 0, 0)
+    }
+    finally {
+        if ($out) { $out.Dispose() }
+        if ($in) { $in.Dispose() }
+    }
+    [pscustomobject]@{
+        Complete = ($bad.Count -eq 0 -and $written -eq $Size)
+        Hash     = $(if ($hasher.Hash) { [BitConverter]::ToString($hasher.Hash).Replace('-', '') } else { $null })
+        Bad      = $bad
+        Written  = $written
+        Aborted  = $aborted
+        Seconds  = [math]::Round($sw.Elapsed.TotalSeconds)
+    }
 }
 
 # 退出光碟（透過檔案總管的「退出」動作）；等待最多 15 秒確認光碟已退出，失敗只記錄警告
@@ -391,9 +513,61 @@ function Invoke-ArchiveDisc {
             }
         }
         if (-not $ok) {
-            Write-Log "讀取失敗（已重試 $ReadAttempts 次，略過此檔）：$($r.Rel)：$lastErr" 'ERROR'
-            $failed.Add([pscustomobject]@{ File = $r.Rel; Bytes = $r.Size; Error = "$lastErr（重試 $ReadAttempts 次仍失敗）" })
+            Write-Log "讀取失敗，先略過此檔（全部讀完後會救援一次）：$($r.Rel)：$lastErr" 'ERROR'
+            $failed.Add([pscustomobject]@{ File = $r.Rel; Bytes = $r.Size; Full = $r.Full; Error = $lastErr })
+            # 立刻寫入紀錄（即使腳本之後被中途停止，也留得下來）
+            Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $r.Rel -Bytes $r.Size -ErrorText $lastErr -Status 'skipped'
         }
+    }
+
+    # 1b) 最後救援：第一輪全部讀完後，對每個讀取失敗的檔案各嘗試一次容錯讀取（逐磁區、壞磁區補 0）
+    #     完整讀回 → 放進正式位置並納入校驗；部分讀回 → 另存 _rescue\（附壞區範圍），仍列為失敗，不當作完整資料
+    if ($failed.Count -gt 0) {
+        $rescueStart = Get-Date
+        $rescueDir   = Join-Path $dest '_rescue'
+        $stillFailed = New-Object System.Collections.Generic.List[object]
+        $nTotal = $failed.Count; $nIdx = 0
+        Write-Log "第一輪結束：$nTotal 個檔案讀取失敗，開始最後救援（每檔最多 $RescueFileSeconds 秒、總共最多 $RescueTotalMinutes 分鐘）" 'WARN'
+        foreach ($x in $failed) {
+            $nIdx++
+            if (((Get-Date) - $rescueStart).TotalMinutes -ge $RescueTotalMinutes) {
+                Write-Log "救援總時間已達 $RescueTotalMinutes 分鐘，不再救援：$($x.File)" 'WARN'
+                $x.Error = "$($x.Error)（未救援：超過救援總時間上限）"
+                $stillFailed.Add($x)
+                Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $x.File -Bytes $x.Bytes -ErrorText $x.Error -Status 'skipped'
+                continue
+            }
+            Set-Status @{ state = 'rescuing'; message = "救援讀取 $nIdx/$nTotal：$($x.File)" }
+            $partial = Join-Path $rescueDir ($x.File + '.partial')
+            $res = $null
+            try { $res = Invoke-RescueFile -Source $x.Full -Target $partial -Size $x.Bytes -MaxSeconds $RescueFileSeconds -MaxBadSectors $RescueMaxBadSectors }
+            catch { $x.Error = "$($x.Error)；救援執行失敗：$(($_.Exception.Message -replace '\s+', ' ').Trim())" }
+            if ($res -and $res.Complete) {
+                $final = Join-Path $dest $x.File
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $final) | Out-Null
+                Move-Item -LiteralPath $partial -Destination $final -Force
+                $srcHash[$x.File] = $res.Hash
+                Write-Log "救援成功（完整讀回）：$($x.File)（$($res.Seconds) 秒）"
+                Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $x.File -Bytes $x.Bytes -ErrorText "第一輪讀取失敗：$($x.Error)；救援後完整讀回" -Status 'rescued-full'
+            }
+            elseif ($res -and $res.Written -gt 0) {
+                $badTxt = @($res.Bad | ForEach-Object { '偏移 {0}，長度 {1}' -f $_.Offset, $_.Length })
+                $mapFile = $partial + '.badranges.txt'
+                @("來源：$($x.File)", "原始大小：$($x.Bytes)", "已寫入：$($res.Written)", "壞區（補 0，內容不可信）：") + $badTxt | Set-Content -LiteralPath $mapFile -Encoding UTF8
+                $x.Error = "$($x.Error)；救援：部分讀回 $($res.Written)/$($x.Bytes) 位元組，壞區 $($res.Bad.Count) 段，另存 _rescue\$($x.File).partial（壞區補 0，不可當完整資料）"
+                Write-Log "救援部分成功：$($x.File)，壞區 $($res.Bad.Count) 段（$($res.Seconds) 秒），另存於 _rescue" 'WARN'
+                Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $x.File -Bytes $x.Bytes -ErrorText $x.Error -Status 'rescued-partial'
+                $stillFailed.Add($x)
+            }
+            else {
+                if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue }
+                $x.Error = "$($x.Error)；救援後仍完全讀不到"
+                Write-Log "救援失敗（完全讀不到）：$($x.File)" 'ERROR'
+                Set-ErrorRecord -Label $label -Source $DriveLetter -Folder (Split-Path -Leaf $dest) -File $x.File -Bytes $x.Bytes -ErrorText $x.Error -Status 'unreadable'
+                $stillFailed.Add($x)
+            }
+        }
+        $failed = $stillFailed
     }
     # 2) 逐檔校驗（目的地在硬碟上讀取，速度快）：存在、大小、SHA256
     # 校驗期間更新狀態（同時更新心跳），避免狀態頁誤判為已停止
@@ -432,28 +606,8 @@ function Invoke-ArchiveDisc {
         $partLines += @($failed | ForEach-Object { '{0}  錯誤：{1}' -f $_.File, $_.Error })
         $partLines | Set-Content -LiteralPath (Join-Path $dest '_PARTIAL.txt') -Encoding UTF8
 
-        # 失敗紀錄彙整到 _catalog\errors.csv（同一張碟同一檔案只記一次）
-        $catDir = Join-Path $DestRoot '_catalog'
-        New-Item -ItemType Directory -Force -Path $catDir | Out-Null
-        $errCsv = Join-Path $catDir 'errors.csv'
-        $existingKeys = @{}
-        if (Test-Path -LiteralPath $errCsv) {
-            foreach ($e in @(Import-Csv -LiteralPath $errCsv)) { $existingKeys["$($e.Label)|$($e.File)"] = $true }
-        }
-        $newRows = @()
-        foreach ($x in $failed) {
-            if (-not $existingKeys.ContainsKey("$label|$($x.File)")) {
-                $newRows += [pscustomobject]@{
-                    Recorded = (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss'); Label = $label; Source = $DriveLetter
-                    Folder = (Split-Path -Leaf $dest); File = $x.File; Bytes = $x.Bytes; Error = $x.Error
-                }
-            }
-        }
-        if ($newRows.Count -gt 0) {
-            if (Test-Path -LiteralPath $errCsv) { $newRows | Export-Csv -LiteralPath $errCsv -NoTypeInformation -Append -Encoding UTF8 }
-            else { $newRows | Export-Csv -LiteralPath $errCsv -NoTypeInformation -Encoding UTF8 }
-        }
-        Write-Log "部分保存：[$label] 有 $($failed.Count) 個檔案讀取失敗，已記錄於 _catalog\errors.csv 與該碟的 _PARTIAL.txt" 'ERROR'
+        # 失敗紀錄已在失敗當下與救援後寫入 _catalog\errors.csv（Set-ErrorRecord），這裡不需要再寫
+        Write-Log "部分保存：[$label] 有 $($failed.Count) 個檔案讀取失敗（含救援後仍失敗），已記錄於 _catalog\errors.csv 與該碟的 _PARTIAL.txt，部分救回的內容在 _rescue\" 'ERROR'
         Set-Status @{ state = 'partial'; message = "部分保存：$label，$($failed.Count) 個檔案讀取失敗（已記錄），其餘已保存" }
         return
     }
