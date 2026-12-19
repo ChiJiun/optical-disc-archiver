@@ -3,7 +3,7 @@
   "FileMatchRatio": 0.5,
   "DefaultCategory": "Other",
   "Categories": [
-    { "Name": "Options", "LabelPattern": "opt|option|選擇權|TXO", "FilePattern": "^(o\\d{8}\\.csv|Opt_)", "FolderLabelPrefix": "Option" },
+    { "Name": "Options", "LabelPattern": "opt|option|選擇權|TXO", "FilePattern": "^(o\\d{8}(_\\d+)?\\.(csv|ftm)|Opt_)", "FolderLabelPrefix": "Option" },
     { "Name": "Futures", "LabelPattern": "fut|future|期貨|TXF" },
     { "Name": "Listed",  "LabelPattern": "twse|listed|上市" },
     { "Name": "OTC",     "LabelPattern": "otc|tpex|上櫃" }
